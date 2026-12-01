@@ -16,6 +16,7 @@ pub mod engine_adapter;
 pub mod danger;
 pub mod hops;
 pub mod hop_knowledge;
+pub mod gates;
 
 /// Cache key for a route search. Everything the search result depends on is in here;
 /// snapshot identity is implicit (the cache lives inside SnapshotState, so a snapshot
@@ -33,6 +34,8 @@ pub struct RouteCacheKey {
     pub mask_bits: Arc<[u64]>,
     pub quick_tele: bool,
     pub portable_fairy: bool,
+    /// The request's origin gates, exactly (see [`gates::GateKey`]; empty = none).
+    pub gate_key: gates::GateKey,
     pub seed: Option<u64>,
     /// The request avoids danger areas AND the snapshot has some (see [`danger`]).
     pub avoid_danger: bool,
@@ -145,7 +148,8 @@ impl CacheOutcome {
 /// packed bits (via [`pack_mask_bits`] — lossless, same rationale as the route-cache
 /// key) plus the quick-tele and portable-fairy-ring flags. Snapshot identity is implicit: the cache lives in
 /// [`SnapshotState`], so a snapshot swap drops it wholesale.
-pub type ProfileKey = (Arc<[u64]>, bool, bool);
+/// (mask bits, quick_tele, portable_fairy, origin gates — see [`gates::GateKey`]).
+pub type ProfileKey = (Arc<[u64]>, bool, bool, gates::GateKey);
 
 /// One cached optimal path with a node -> position index, for exact sub-path reuse.
 /// `res` is the same allocation the route cache holds (T3.6).
@@ -888,7 +892,7 @@ mod subpath_tests {
     #[test]
     fn subpath_cache_serves_exact_slices_and_reports_goal_known() {
         let cache = new_subpath_cache().expect("enabled by default");
-        let key: ProfileKey = (Arc::from([0b101u64]), false, false);
+        let key: ProfileKey = (Arc::from([0b101u64]), false, false, Arc::from([] as [i32; 0]));
         insert(&cache, &key, res(vec![10, 11, 12, 13], vec![0.0, 300.0, 600.0, 1024.0]));
 
         // suffix
@@ -911,7 +915,7 @@ mod subpath_tests {
         let (hit, known) = subpath_lookup(&cache, &key, 10, 99);
         assert!(hit.is_none() && !known);
         // other profile sees nothing
-        assert!(subpath_lookup(&cache, &(Arc::from([0b111u64]), false, false), 11, 13).0.is_none());
+        assert!(subpath_lookup(&cache, &(Arc::from([0b111u64]), false, false, Arc::from([] as [i32; 0])), 11, 13).0.is_none());
         // truncated / not-found results are never inserted
         let mut bad = res(vec![1, 2], vec![0.0, 300.0]);
         bad.status = SearchStatus::BudgetExceeded;

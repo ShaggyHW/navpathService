@@ -323,6 +323,7 @@ fn main() {
                 &mask,
                 entry.quick_tele,
                 false,
+                Default::default(),
             );
             (mask, recoster, artifacts)
         });

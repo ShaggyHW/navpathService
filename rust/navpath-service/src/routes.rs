@@ -43,6 +43,9 @@ pub struct RequirementKV {
 pub struct Profile {
     #[serde(default)]
     pub requirements: Vec<RequirementKV>,
+    /// Teleports usable only inside areas (see [`crate::gates`]): `[{key, areas}]`.
+    #[serde(default, rename = "originGates")]
+    pub origin_gates: Vec<crate::gates::OriginGate>,
 }
 
 fn req_has_quick_tele(reqs: &[RequirementKV]) -> bool {
@@ -1027,6 +1030,13 @@ fn build_route_payload(
                     (Some(o), Some((_, d))) if o.cost() >= fairy_rings[d].cost_ms => None,
                     (o, _) => o,
                 };
+                // An origin-gated teleport taken from a tile inside its area (any step).
+                let anchored = job.gates.hop_to((x1, y1, p1), v);
+                let origin = match (origin, anchored) {
+                    (Some(o), Some(a)) if a.cost < o.cost() => None,
+                    (o, _) => o,
+                };
+                let anchored = anchored.filter(|a| ring_hop.is_none_or(|(_, d)| a.cost < fairy_rings[d].cost_ms));
                 if let Some(o) = origin {
                     acts.push(match o {
                         OriginHop::Global(gc, meta) => global_action(meta, quick_tele, gc, (x1, y1, p1), (x2, y2, p2)),
@@ -1034,6 +1044,8 @@ fn build_route_payload(
                             fairy_action(None, &fairy_rings[d], (x1, y1, p1), (x2, y2, p2), cost as f64)
                         }
                     });
+                } else if let Some(a) = anchored {
+                    acts.push(anchored_action(&globals[a.global].meta, a, quick_tele, (x1, y1, p1), (x2, y2, p2)));
                 } else if let Some((s, d)) = ring_hop {
                     let dst_ring = &fairy_rings[d];
                     acts.push(fairy_action(Some(&fairy_rings[s]), dst_ring, (x1, y1, p1), (x2, y2, p2), dst_ring.cost_ms as f64));
@@ -1180,6 +1192,23 @@ fn global_action(
     }))
 }
 
+/// An origin-gated teleport (see [`crate::gates`]) as a global action, its metadata tagged
+/// with `origin_gate` (the gated key(s), comma-joined) so the client knows the step must
+/// start inside that key's area.
+fn anchored_action(
+    meta: &Arc<serde_json::Value>,
+    gated: &crate::gates::GatedGlobal,
+    quick_tele: bool,
+    from: (i32, i32, i32),
+    to: (i32, i32, i32),
+) -> Action {
+    let mut m = (**meta).clone();
+    if let Some(obj) = m.as_object_mut() {
+        obj.insert("origin_gate".to_string(), serde_json::Value::String(gated.keys.join(",")));
+    }
+    global_action(&Arc::new(m), quick_tele, gated.cost, from, to)
+}
+
 /// Everything one route's search and payload work needs, shared by its blocking tasks
 /// behind ONE `Arc` (T3.15: the handler used to clone ~15 separate Arcs and the
 /// eligibility mask twice per request).
@@ -1208,6 +1237,8 @@ struct RouteJob {
     /// Danger areas this request routes around (`avoidDangerAreas` on and the snapshot
     /// has some); None = plain routing.
     danger: Option<Arc<crate::danger::DangerAreas>>,
+    /// The request's origin gates (labels anchored hops in the payload).
+    gates: Arc<crate::gates::RequestGates>,
 }
 
 /// The pre-serialized halves of a response (T3.13), and the route's cost.
@@ -1705,11 +1736,18 @@ fn profile_artifacts(
     mask: &navpath_core::eligibility::EligibilityMask,
     quick_tele: bool,
     portable_fairy: bool,
+    gates: &crate::gates::RequestGates,
 ) -> Arc<engine_adapter::ProfileArtifacts> {
     let hit = cur.profile_cache.lock().ok().and_then(|mut c| c.get(profile_key).cloned());
     match hit {
         Some(a) => a,
         None => {
+            // The gated teleports' anchored hops (one per web tile in their areas). The
+            // gate key is part of `profile_key`, so they are cached with the rest.
+            let anchored = match cur.snapshot.as_ref() {
+                Some(snap) if !gates.is_empty() => crate::gates::build_anchored(snap, &gates.gated),
+                _ => Default::default(),
+            };
             let built = Arc::new(engine_adapter::build_profile_artifacts(
                 neighbors,
                 cur.neighbors_rev.as_deref(),
@@ -1718,6 +1756,7 @@ fn profile_artifacts(
                 mask,
                 quick_tele,
                 portable_fairy,
+                anchored,
             ));
             if let Ok(mut c) = cur.profile_cache.lock() {
                 c.put(profile_key.clone(), built.clone());
@@ -1782,13 +1821,16 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
     let portable_fairy = req_has_portable_fairy(&req.profile.requirements);
     let danger = if req_avoid_danger(&req.profile.requirements) { cur.active_danger().cloned() } else { None };
 
-    let mask = request_mask(snap, &req.profile);
+    let mut mask = request_mask(snap, &req.profile);
+    // Origin gates: gated keys' tags are forced off in `mask` (no origin use) and come
+    // back as anchored hops from their areas (see crate::gates).
+    let gates = Arc::new(crate::gates::apply(snap, &cur.globals, &req.profile.origin_gates, &mut mask));
 
     // Route results are pure functions of (snapshot, endpoints, eligibility, seed);
     // repeated requests hit the per-snapshot LRU and skip the search entirely (payload
     // is still rebuilt per request so one entry serves every options combination).
     let mask_bits = crate::pack_mask_bits(&mask.satisfied);
-    let profile_key: crate::ProfileKey = (mask_bits.clone(), quick_tele, portable_fairy);
+    let profile_key: crate::ProfileKey = (mask_bits.clone(), quick_tele, portable_fairy, gates.key.clone());
     let cache_key = crate::RouteCacheKey {
         virtual_start: used_virtual_start,
         sid: if used_virtual_start { 0 } else { sid },
@@ -1796,6 +1838,7 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
         mask_bits,
         quick_tele,
         portable_fairy,
+        gate_key: gates.key.clone(),
         seed: if crate::cache_ignore_seed() { None } else { req.seed },
         avoid_danger: danger.is_some(),
     };
@@ -1883,6 +1926,7 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
         virtual_start_from,
         index_subpath: cur.subpath_cache.is_some() && !used_virtual_start && seed.is_none(),
         danger,
+        gates: gates.clone(),
     };
 
     // ---- Cache / sub-path hit: no search, no permit. ----
@@ -1915,7 +1959,7 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
     // rebuilding. Cheap (a lock + at worst one ~1.7k-slot scan). Resolved before the
     // precheck, which reads the profile's reachability view (T3.14).
     let artifacts: Arc<engine_adapter::ProfileArtifacts> =
-        profile_artifacts(&cur, neighbors.as_ref(), &profile_key, &job.mask, quick_tele, portable_fairy);
+        profile_artifacts(&cur, neighbors.as_ref(), &profile_key, &job.mask, quick_tele, portable_fairy, &gates);
 
     // Exact reachability precheck (roadmap 4.1): eligibility never gates walk edges,
     // so "can this goal be reached at all under this profile" is decided on the
@@ -2556,10 +2600,11 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
     let quick_tele = req_has_quick_tele(&req.profile.requirements);
     let portable_fairy = req_has_portable_fairy(&req.profile.requirements);
     let danger = if req_avoid_danger(&req.profile.requirements) { cur.active_danger().cloned() } else { None };
-    let mask = request_mask(snap, &req.profile);
+    let mut mask = request_mask(snap, &req.profile);
+    let gates = Arc::new(crate::gates::apply(snap, &cur.globals, &req.profile.origin_gates, &mut mask));
     let mask_bits = crate::pack_mask_bits(&mask.satisfied);
-    let profile_key: crate::ProfileKey = (mask_bits, quick_tele, portable_fairy);
-    let artifacts = profile_artifacts(&cur, neighbors.as_ref(), &profile_key, &mask, quick_tele, portable_fairy);
+    let profile_key: crate::ProfileKey = (mask_bits, quick_tele, portable_fairy, gates.key.clone());
+    let artifacts = profile_artifacts(&cur, neighbors.as_ref(), &profile_key, &mask, quick_tele, portable_fairy, &gates);
 
     // Exact reachability (as /route's precheck): keep the tiles in components the
     // profile can reach from this start; none left = found=false, no search.
@@ -2624,6 +2669,7 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
         // Area results stay out of the shared caches: /route is unaffected.
         index_subpath: false,
         danger,
+        gates,
     });
 
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));

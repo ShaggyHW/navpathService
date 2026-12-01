@@ -101,7 +101,7 @@ fn main() {
     let nodes = snap.counts().nodes as usize;
     let mask = navpath_core::eligibility::EligibilityMask { satisfied: vec![profile == "all"; snap.req_tags().len() / 4] };
     let arts = build_profile_artifacts(
-        st.neighbors.as_ref().unwrap(), st.neighbors_rev.as_deref(), &st.globals, &st.fairy_rings, &mask, false, false,
+        st.neighbors.as_ref().unwrap(), st.neighbors_rev.as_deref(), &st.globals, &st.fairy_rings, &mask, false, false, Default::default(),
     );
     let cg = st.comp_graph.clone().unwrap();
     let comps = snap.comp_ids();

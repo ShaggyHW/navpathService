@@ -386,7 +386,7 @@ cargo run -p navpath-service --release -- --no-seed
 ## Route cache
 
 Results are cached per snapshot in an LRU keyed on
-`(start, goal, exact eligibility bits, hasQuickTele, hasPortableFairyRing, seed)`. A hit skips the search
+`(start, goal, exact eligibility bits, hasQuickTele, hasPortableFairyRing, origin gates, seed)`. A hit skips the search
 entirely (sub-millisecond responses); the actions/geometry payload is still rebuilt per
 request, so one entry serves every `options`/`surge`/`dive` combination. The cache is
 dropped whenever the snapshot is swapped (`/admin/reload`). A reload whose snapshot file
@@ -486,3 +486,42 @@ emits it as `{"type":"fairy_ring", "from":{min,max} (no object_id), "code", "met
 "destination_code", "action"}}` — also as the first action of an off-graph (virtual) start. A teleport
 edge on the first step is labelled by the cheapest of global / portable / ring-to-ring hop; later
 teleport edges are ring hops (globals are never relaxed past the start).
+
+## Origin gates
+
+Some teleports work only in certain places (the Disk of returning: only in a bank the launcher flags
+`canUseDiscOfReturning`, or the return spot). The item tab has no origin columns, so the client sends the
+places with every request, next to the requirements:
+
+```json
+"profile": {
+  "requirements": [{"key": "hasDiscOfReturning", "value": 1}, ...],
+  "originGates": [
+    {"key": "hasDiscOfReturning", "areas": [[minX, minY, maxX, maxY, plane], ...]}
+  ]
+}
+```
+
+- **Mask:** a global whose requirements name a gated key is no longer an origin global. `gates::apply`
+  forces that key's tags to false in the request mask, so origin seeds, virtual starts, the
+  reachability view and payload labelling all drop it.
+- **Anchored hops:** the gated globals the ORIGINAL mask allowed become hops (dst, sheet cost) from every
+  nav-web tile inside the key's areas (`gates::build_anchored`, cached in the profile artifacts). An
+  area with no web tile logs `origin gate area has no nav-web tile`. An area over 250k tiles is skipped.
+  With several gated keys on one global, a tile must be in every key's areas.
+- **Search:** the engine relaxes anchored hops on pop, like fairy hops (`ExtraEdges::anchored_*`). They
+  are not in the ALT tables, so the heuristic is capped at `min(w + h(dst)) - 1 ms` over the anchored
+  hops (still admissible, and it lifts the h = INF pruning for goals reachable only through a gate).
+  Jump points are off (they skip bank tiles), and the profile runs on the unidirectional engine (no
+  backward mirror). A long route with gates but no use for them costs ~2.5x the JPS time (16 -> 40 ms
+  Lumbridge -> Varrock).
+- **Reachability:** the profile's `ProfileReach` gets one component edge per anchored hop.
+- **Cache keys:** the profile key and the route-cache key carry the exact gate data (`gates::GateKey`:
+  per gated global its index, cost and areas), so two requests with different areas never share a result.
+- **Payload:** the hop is a global action (`type` = the teleport's first step kind) with
+  `metadata.origin_gate` = the gated key(s), lowercased and comma-joined. Its `from` is the area tile
+  the route walked to.
+- No gates, or gates naming no key the snapshot uses: identical to before (empty gate key, nothing
+  forced off).
+- Tests: `navpath-core` `anchored_*` (engine), `navpath-service/tests/origin_gates.rs` (HTTP),
+  `gates.rs` unit tests.

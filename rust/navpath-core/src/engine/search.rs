@@ -793,6 +793,14 @@ impl SearchContext {
 ///   hop to every entry in `fairy_dests` (sorted by dst id; the self-hop is skipped during
 ///   the merge). Both slices are shared for the whole query — no per-pop allocation.
 ///
+/// - Anchored hops (origin gates) are location-specific teleports the profile carries with
+///   it: `anchored_sources` (sorted, deduped) node `anchored_sources[i]` can hop to every
+///   entry of `anchored_dests[anchored_offsets[i]..anchored_offsets[i + 1]]`. Unlike fairy
+///   hops they are not in the ALT tables (they arrive per request), so a search with any
+///   caps its heuristic at the cheapest anchored landing's bound (see
+///   [`EngineView::anchored_bound`]), runs without jump points (bank tiles must pop), and
+///   the service keeps it off the bidirectional engine.
+///
 /// `Cow` so the service borrows these straight out of its per-profile artifact cache
 /// (no per-request copies) while tests and examples keep assigning owned Vecs.
 pub struct ExtraEdges<'a> {
@@ -810,6 +818,12 @@ pub struct ExtraEdges<'a> {
     /// mismatched base silently falls back to the per-search aggregation (identical
     /// result either way — min/AND aggregation is order-independent).
     pub global_rev_base: Option<&'a RevAnchorBase>,
+    /// Sorted, deduped node ids with anchored hops (origin-gated teleports).
+    pub anchored_sources: std::borrow::Cow<'a, [u32]>,
+    /// CSR offsets into `anchored_dests`, `anchored_sources.len() + 1` entries.
+    pub anchored_offsets: std::borrow::Cow<'a, [u32]>,
+    /// (dst, cost) per anchored source, in CSR order.
+    pub anchored_dests: std::borrow::Cow<'a, [(u32, f32)]>,
 }
 
 impl Default for ExtraEdges<'_> {
@@ -819,7 +833,33 @@ impl Default for ExtraEdges<'_> {
             fairy_sources: std::borrow::Cow::Borrowed(&[]),
             fairy_dests: std::borrow::Cow::Borrowed(&[]),
             global_rev_base: None,
+            anchored_sources: std::borrow::Cow::Borrowed(&[]),
+            anchored_offsets: std::borrow::Cow::Borrowed(&[]),
+            anchored_dests: std::borrow::Cow::Borrowed(&[]),
         }
+    }
+}
+
+impl ExtraEdges<'_> {
+    /// The anchored hops leaving `id` (empty for every node that is not an anchored source).
+    #[inline]
+    pub fn anchored_from(&self, id: u32) -> &[(u32, f32)] {
+        if self.anchored_sources.is_empty() {
+            return &[];
+        }
+        match self.anchored_sources.binary_search(&id) {
+            Ok(i) => {
+                let (a, b) = (self.anchored_offsets[i] as usize, self.anchored_offsets[i + 1] as usize);
+                &self.anchored_dests[a..b]
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// True when the profile carries any anchored hop.
+    #[inline]
+    pub fn has_anchored(&self) -> bool {
+        !self.anchored_sources.is_empty()
     }
 }
 
@@ -935,6 +975,21 @@ pub struct EngineView<'a> {
 }
 
 impl<'a> EngineView<'a> {
+    /// Heuristic cap for a search carrying anchored hops (see [`ExtraEdges`]): the
+    /// cheapest `w + h(dst)` over every anchored hop, less 1 ms so the capped bound stays
+    /// strictly below the true remaining cost at non-goal nodes (the ALT rows keep one
+    /// quantum of slack for the same reason). INFINITY without anchored hops, so the
+    /// plain heuristic is untouched. `h` is the uncapped per-search heuristic.
+    pub fn anchored_bound(&self, h: &impl Fn(u32) -> f32) -> f32 {
+        let mut cap = f32::INFINITY;
+        for &(dst, w) in self.extra.anchored_dests.iter() {
+            if (dst as usize) < self.nodes {
+                cap = cap.min(w + h(dst));
+            }
+        }
+        if cap.is_finite() { (cap - 1.0).max(0.0) } else { cap }
+    }
+
     pub fn from_snapshot(s: &'a Snapshot) -> Self {
         let nodes = s.counts().nodes as usize;
         let macros = NeighborProvider::new(nodes, s.macro_src(), s.macro_dst(), s.macro_w());
@@ -1093,7 +1148,9 @@ impl<'a> EngineView<'a> {
         let bucket = params.bucket_ms;
         // Penalized pricing is non-uniform: no canonical pruning, no jump points.
         let canon = if J::PENALIZED { None } else { canonical_ctx(self, params.seed) };
-        let jps = self.jps && canon.is_some_and(|(cg, ..)| cg.has_jps());
+        // Anchored hops leave from ordinary tiles (bank tiles) that jump points skip
+        // over, so a search carrying any runs plain/canonical expansion instead.
+        let jps = self.jps && !self.extra.has_anchored() && canon.is_some_and(|(cg, ..)| cg.has_jps());
         let tag = QueryTag {
             bidir: false,
             origin,
@@ -1130,7 +1187,15 @@ impl<'a> EngineView<'a> {
         // h(u) == INFINITY proves u cannot reach the goal through any edge the search may
         // relax, so such nodes are never pushed. This also prevents an f=INF heap
         // plateau, where tie-breaking degrades into DFS-like mass reopenings.
-        let h = |u: u32| -> f32 { self.lm.h_active(u, &active) };
+        //
+        // Anchored hops are the exception: they leave from non-origin nodes and are NOT in
+        // the tables. Any path that takes one costs at least min over anchored hops of
+        // (w + h(dst)) from wherever it is, so capping h at that bound keeps it admissible
+        // (and consistent: min of a consistent h and a constant). It also lifts the
+        // h == INFINITY pruning for nodes that reach the goal only through an anchored hop.
+        let h_base = |u: u32| -> f32 { self.lm.h_active(u, &active) };
+        let cap = self.anchored_bound(&h_base);
+        let h = |u: u32| -> f32 { h_base(u).min(cap) };
 
         // Arrival direction code of a NON-walk relaxation (macro / fairy / global) for
         // canonical pruning — the direction the pop-time successor table would recover
@@ -1380,6 +1445,11 @@ impl<'a> EngineView<'a> {
                 }
             }
             for &(v_id, w) in extra_slice {
+                if v_id != id {
+                    relax(v_id, gcur + jit.w(id, v_id, w), arr(id, v_id), ctx, &mut incumbent);
+                }
+            }
+            for &(v_id, w) in self.extra.anchored_from(id) {
                 if v_id != id {
                     relax(v_id, gcur + jit.w(id, v_id, w), arr(id, v_id), ctx, &mut incumbent);
                 }
@@ -1646,6 +1716,9 @@ impl<'a> EngineView<'a> {
         jit: J,
         resume: bool,
     ) -> SearchResult {
+        // Anchored hops have no backward mirror here (and no ALT coverage): callers route
+        // profiles that carry them through the unidirectional engine.
+        debug_assert!(!self.extra.has_anchored(), "bidirectional search does not support anchored hops");
         let n = self.nodes;
         let goal_id = params.goal;
         let bucket = params.bucket_ms;
@@ -2179,6 +2252,80 @@ mod tests {
         let res2 = view.astar(SearchParams { start: 2, goal: 3, macro_filter: None, seed: None, max_pops: None, cancel: None, bucket_ms: 0.0 }, &mut ctx);
         assert!(!res2.found);
         assert_eq!(res2.status, SearchStatus::NotFound);
+    }
+
+    #[test]
+    fn anchored_hops_only_from_their_sources() {
+        // 0 -1-> 1 -1-> 2; node 1 (a "bank tile") may hop to the isolated node 3 for 0.5,
+        // node 2 may hop to 4 for 0.25. Node 3 is reachable only through the hop at 1.
+        let walk_src = [0u32, 1];
+        let walk_dst = [1u32, 2];
+        let walk_w = [1.0f32, 1.0];
+        let mut view = line_view(&walk_src, &walk_dst, &walk_w, &[], &[], &[], 5);
+        view.extra.anchored_sources = vec![1, 2].into();
+        view.extra.anchored_offsets = vec![0, 1, 2].into();
+        view.extra.anchored_dests = vec![(3, 0.5), (4, 0.25)].into();
+        let mut ctx = SearchContext::new(5);
+        let p = |start, goal| SearchParams { start, goal, macro_filter: None, seed: None, max_pops: None, cancel: None, bucket_ms: 0.0 };
+        let res = view.astar(p(0, 3), &mut ctx);
+        assert!(res.found);
+        assert_eq!(res.path, vec![0, 1, 3]);
+        assert!((res.cost - 1.5).abs() < 1e-6);
+        // Starting ON the source uses the hop at once.
+        let res = view.astar(p(1, 3), &mut ctx);
+        assert_eq!(res.path, vec![1, 3]);
+        assert!((res.cost - 0.5).abs() < 1e-6);
+        // Past the source (no walk back) the hop is gone: 3 is unreachable from 2.
+        let res = view.astar(p(2, 3), &mut ctx);
+        assert!(!res.found);
+        // Each source keeps its own destinations.
+        let res = view.astar(p(0, 4), &mut ctx);
+        assert_eq!(res.path, vec![0, 1, 2, 4]);
+        assert!((res.cost - 2.25).abs() < 1e-6);
+        // Unlike globals, the hop is not available from the start node.
+        assert_eq!(view.extra.anchored_from(0), &[] as &[(u32, f32)]);
+    }
+
+    #[test]
+    fn anchored_hops_reachable_from_multi_source_seeds() {
+        // Virtual start: seeded at 0, walks to the source 1 and hops to 3.
+        let walk_src = [0u32, 1];
+        let walk_dst = [1u32, 2];
+        let walk_w = [1.0f32, 1.0];
+        let mut view = line_view(&walk_src, &walk_dst, &walk_w, &[], &[], &[], 4);
+        view.extra.anchored_sources = vec![1].into();
+        view.extra.anchored_offsets = vec![0, 1].into();
+        view.extra.anchored_dests = vec![(3, 0.5)].into();
+        let mut ctx = SearchContext::new(4);
+        let params = SearchParams { start: 3, goal: 3, macro_filter: None, seed: None, max_pops: None, cancel: None, bucket_ms: 0.0 };
+        let res = view.astar_multi(&[(0, 2.0)], params, &mut ctx);
+        assert!(res.found);
+        assert_eq!(res.path, vec![0, 1, 3]);
+        assert!((res.cost - 3.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn anchored_bound_caps_the_heuristic() {
+        let walk_src = [0u32];
+        let walk_dst = [1u32];
+        let walk_w = [1.0f32];
+        let mut view = line_view(&walk_src, &walk_dst, &walk_w, &[], &[], &[], 4);
+        // No anchored hops: no cap.
+        assert_eq!(view.anchored_bound(&|_| 7.0), f32::INFINITY);
+        view.extra.anchored_sources = vec![0, 1].into();
+        view.extra.anchored_offsets = vec![0, 1, 2].into();
+        view.extra.anchored_dests = vec![(2, 5.0), (3, 2.0)].into();
+        // min(5 + h(2), 2 + h(3)) - 1 ms, with h(2) = 10, h(3) = 20.
+        let h = |u: u32| if u == 2 { 10.0 } else if u == 3 { 20.0 } else { f32::INFINITY };
+        assert!((view.anchored_bound(&h) - 14.0).abs() < 1e-6);
+        // A landing that cannot reach the goal (h = INF) never caps.
+        assert_eq!(view.anchored_bound(&|_| f32::INFINITY), f32::INFINITY);
+        // Never negative.
+        let mut v2 = line_view(&walk_src, &walk_dst, &walk_w, &[], &[], &[], 4);
+        v2.extra.anchored_sources = vec![0].into();
+        v2.extra.anchored_offsets = vec![0, 1].into();
+        v2.extra.anchored_dests = vec![(1, 0.5)].into();
+        assert_eq!(v2.anchored_bound(&|_| 0.0), 0.0);
     }
 
     #[test]
