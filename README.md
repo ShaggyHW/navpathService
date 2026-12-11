@@ -279,7 +279,7 @@ actions' `cost_ms` — on `/route` and `/route_area`, whether or not actions are
   (`WALK_DIAGONAL_TIEBREAK_MS`), so among routes with the fewest steps it picks one with
   the fewest diagonals (natural shapes, no zig-zags, deterministic); the tie-break is
   never part of the served cost.
-- **Surge / Dive** (`surge.enabled/charges/cooldown_ms`, `dive.enabled/available_in_ms/
+- **Surge / Dive, hop model 1** (`hop_model: 1`; `surge.enabled/charges/cooldown_ms`, `dive.enabled/available_in_ms/
   cooldown_ms`) are placed after the search by the game's hop trajectory (diagonal step
   toward the target if walkable, else x, else y, inside the start/target rectangle — hops
   slide around corners; `src/hops.rs`) and a simple cast schedule: minimum gain Surge 8 /
@@ -289,6 +289,31 @@ actions' `cost_ms` — on `/route` and `/route_area`, whether or not actions are
   after cooldown, 1.2 s after a teleport/interaction landing, the 2-tick anti-spam delay
   between Surges. Each hop action costs one tick (600 ms) and replaces the walk steps it
   skips (`tiles_covered`).
+- **Live ability state** (any hop model): `surge.ready_in_ms` and `escape.ready_in_ms` are
+  the ms until each charge is back (`[0, 4200]`; missing = ready); `dive.available_in_ms`
+  likewise.
+- **Hop model 2** (the default since 2026-12-10; `hop_model: 1` asks for the model above)
+  prices the walk the way the Hoor2 client casts as of 2026-12-10 (its
+  `docs/surge_dive_improvements/NAVPATH_HOP_COST_PLAN.md`, Phases 1-3):
+  - Surge goes the walk's next step out of its tile (the 952-4 rule), or the step in for 8 s
+    after an Escape.
+  - Hops fire only on tick tiles.
+  - The 2 steps run in a hop's own tick are discounted by the measured share (Surge 0.66,
+    Dive 0.30, Escape 0.37), and a hop's `cost_ms` takes the discount.
+  - Surge → Dive and Dive → Surge go in one tick, so the second hop costs ~12 ms.
+  - Minimum gains are the client's: Surge 8 (5 with both charges up), Dive 8, Escape 6
+    (4 with both charges up). On the last 25 tiles, Surge / Escape need 4 when landing
+    within 4 of the end, and Dive needs 7 within 2.
+  - Surge and Escape lock each other for 2 ticks.
+  - On `/route_area` a hop landing anywhere in the area ends the walk, and a Dive may aim
+    at the area's tiles.
+  - **Escape** (`escape.enabled/charges/cooldown_ms/ready_in_ms`) goes 7 tiles back from
+    the facing:
+    - turned by a click on the tile behind: one tick with both charges up, else a tick
+      stepping back first, `cost_ms` 1200;
+    - free when the player already faces away from the way on.
+    It is tried only when Surge and Dive cast nothing. An `escape` action (`from`, `to`,
+    `cost_ms`, `tiles_covered`) is emitted only to a request that enabled Escape.
 - Macro / teleport / fairy steps cost what they did before.
 
 ### Route to an area
@@ -310,7 +335,7 @@ curl -s http://127.0.0.1:8080/route_area \
 ```
 
 - **Request:** the `/route` body (`start` or `start_id`, `profile`, `options`, `surge`,
-  `dive`, `seed`), plus the goal set. `goal_area` is an inclusive rectangle on one plane
+  `dive`, `escape`, `hop_model`, `seed`), plus the goal set. `goal_area` is an inclusive rectangle on one plane
   (at most 4096 tiles, i.e. 64x64). `goal_tiles` is an explicit list that may span planes
   (at most 4096). Give either or both; the goal set is their union. Tiles that are not in
   the snapshot are skipped. A start that is off the snapshot enters through a global

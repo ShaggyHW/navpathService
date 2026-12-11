@@ -110,6 +110,69 @@ pub struct SurgeConfig {
     pub charges: u32,
     #[serde(default = "default_cooldown_ms")]
     pub cooldown_ms: f64,
+    /// ms until each charge is back, from the varps (missing / short = ready).
+    #[serde(default)]
+    pub ready_in_ms: Vec<f64>,
+}
+
+/// Escape (cast by `hop_model` 2 only; an `escape` action is emitted only when enabled).
+#[derive(Debug, Deserialize, Clone)]
+pub struct EscapeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 2 with Double Escape.
+    #[serde(default = "default_escape_charges")]
+    pub charges: u32,
+    #[serde(default = "default_cooldown_ms")]
+    pub cooldown_ms: f64,
+    /// ms until each charge is back (missing / short = ready).
+    #[serde(default)]
+    pub ready_in_ms: Vec<f64>,
+}
+
+fn default_escape_charges() -> u32 {
+    1
+}
+
+impl Default for EscapeConfig {
+    fn default() -> Self {
+        Self { enabled: false, charges: default_escape_charges(), cooldown_ms: default_cooldown_ms(), ready_in_ms: Vec::new() }
+    }
+}
+
+/// Which hop model prices the walks (see [`crate::hops`]): absent = 2 (since
+/// 2026-12-10, the user); `hop_model: 1` asks for the 2026-11-13 model.
+fn default_hop_model() -> u32 {
+    crate::hops::HOP_MODEL_V2
+}
+
+/// A request's ability inputs, as the hop pass reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct HopRequest<'a> {
+    pub surge: &'a SurgeConfig,
+    pub dive: &'a DiveConfig,
+    pub escape: &'a EscapeConfig,
+    pub hop_model: u32,
+}
+
+impl HopRequest<'_> {
+    fn abilities(&self) -> crate::hops::Abilities {
+        let two = |v: &[f64]| [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)];
+        crate::hops::Abilities {
+            model: self.hop_model,
+            surge: self.surge.enabled,
+            surge_charges: self.surge.charges,
+            surge_cooldown_ms: self.surge.cooldown_ms,
+            surge_ready_in_ms: two(&self.surge.ready_in_ms),
+            dive: self.dive.enabled,
+            dive_available_in_ms: self.dive.available_in_ms,
+            dive_cooldown_ms: self.dive.cooldown_ms,
+            escape: self.escape.enabled,
+            escape_charges: self.escape.charges,
+            escape_cooldown_ms: self.escape.cooldown_ms,
+            escape_ready_in_ms: two(&self.escape.ready_in_ms),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -132,6 +195,7 @@ impl Default for SurgeConfig {
             enabled: false,
             charges: 0,
             cooldown_ms: default_cooldown_ms(),
+            ready_in_ms: Vec::new(),
         }
     }
 }
@@ -182,13 +246,13 @@ impl MoveAction {
     }
 }
 
-/// Surge/dive inserted by [`optimize_with_surge_dive`]. `cost_ms` is the hop's real
-/// time (one tick, [`crate::hops::HOP_MS`]); it serializes as an integer, as it always
-/// has.
+/// Surge/dive/escape inserted by [`optimize_with_surge_dive`]. `cost_ms` is the hop's
+/// real time (one tick, [`crate::hops::HOP_MS`], in hop model 1; see [`crate::hops::Hop`]
+/// for model 2); it serializes as an integer, as it always has.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct AbilityAction {
     #[serde(rename = "type")]
-    pub kind: &'static str, // "surge" | "dive"
+    pub kind: &'static str, // "surge" | "dive" | "escape" (only when the request enabled Escape)
     pub from: [i32; 3],
     pub to: [i32; 3],
     pub cost_ms: u32,
@@ -366,23 +430,20 @@ impl Action {
 /// actions only carry their destination (`to`), so the first move's origin exists nowhere
 /// in the list. `rule` decides which single steps a hop may take (the snapshot's walk
 /// graph in production).
+///
+/// `area` (`/route_area`, hop model 2): the arrival area of the route's last walk run. A
+/// hop that lands in it ends the walk there (the run's remaining moves are dropped), as
+/// the client's walk ends on any area tile.
 fn optimize_with_surge_dive<R: crate::hops::StepRule + ?Sized>(
     actions: Vec<Action>,
-    surge_config: &SurgeConfig,
-    dive_config: &DiveConfig,
+    hops: &HopRequest,
     route_origin: Option<(i32, i32, i32)>,
+    area: Option<&crate::hops::ArrivalArea>,
     rule: &mut R,
     learned: &crate::hop_knowledge::HopKnowledge,
 ) -> Vec<Action> {
-    use crate::hops::{Abilities, HopKind, HopState, HOP_MS, LANDING_HOLD_MS};
-    let abilities = Abilities {
-        surge: surge_config.enabled,
-        surge_charges: surge_config.charges,
-        surge_cooldown_ms: surge_config.cooldown_ms,
-        dive: dive_config.enabled,
-        dive_available_in_ms: dive_config.available_in_ms,
-        dive_cooldown_ms: dive_config.cooldown_ms,
-    };
+    use crate::hops::{HopKind, HopState, LANDING_HOLD_MS};
+    let abilities = hops.abilities();
     if !abilities.any() {
         return actions;
     }
@@ -419,17 +480,20 @@ fn optimize_with_surge_dive<R: crate::hops::StepRule + ?Sized>(
         tiles.extend(moves.iter().map(MoveAction::dest));
 
         let mut walked = 0usize;
-        for hop in state.plan_walk(rule, &tiles) {
+        // The arrival area applies to the route's last walk run only.
+        let run_area = if iter.peek().is_none() { area } else { None };
+        for hop in state.plan_walk_in(rule, &tiles, run_area) {
             result.extend(moves[walked..hop.from].iter().copied().map(Action::Move));
-            let (f, t) = (tiles[hop.from], tiles[hop.to]);
+            let (f, t) = (tiles[hop.from], hop.land);
             result.push(Action::Ability(AbilityAction {
                 kind: match hop.kind {
                     HopKind::Surge => "surge",
                     HopKind::Dive => "dive",
+                    HopKind::Escape => "escape",
                 },
                 from: [f.0, f.1, f.2],
                 to: [t.0, t.1, t.2],
-                cost_ms: HOP_MS as u32,
+                cost_ms: hop.cost_ms.round().max(0.0) as u32,
                 tiles_covered: hop.to - hop.from,
             }));
             walked = hop.to;
@@ -453,9 +517,12 @@ pub struct RouteRequest {
     #[serde(default)] pub goal: Option<NodeTile>,
     #[serde(default)] pub profile: Profile,
     #[serde(default)] pub options: RouteOptions,
-    // Surge and Dive abilities
+    // Surge, Dive and Escape abilities
     #[serde(default)] pub surge: SurgeConfig,
     #[serde(default)] pub dive: DiveConfig,
+    #[serde(default)] pub escape: EscapeConfig,
+    /// The hop model that prices the walks (see `crate::hops`): absent = 2, 1 = the old one.
+    #[serde(default = "default_hop_model")] pub hop_model: u32,
     /// Optional seed for path randomization. Same seed = same path. Different seeds = potentially different paths.
     #[serde(default)] pub seed: Option<u64>,
 }
@@ -1115,7 +1182,15 @@ fn build_route_payload(
     // Insert Surge/Dive along the walks, by the game's hop model on this snapshot plus the
     // hop edges the clients learned.
     let mut steps = crate::hops::SnapshotSteps::with_knowledge(snap, learned.clone());
-    (Some(optimize_with_surge_dive(acts, &job.surge, &job.dive, route_origin, &mut steps, &learned)), geometry)
+    let hops = HopRequest { surge: &job.surge, dive: &job.dive, escape: &job.escape, hop_model: job.hop_model };
+    // `/route_area` under hop model 2: a landing anywhere in the area ends the walk.
+    let area = match &job.goals {
+        Some(g) if job.hop_model >= crate::hops::HOP_MODEL_V2 && hops.abilities().any() => {
+            crate::hops::ArrivalArea::new(g.nodes().iter().map(|&n| snap.node_coord(n)))
+        }
+        _ => None,
+    };
+    (Some(optimize_with_surge_dive(acts, &hops, route_origin, area.as_ref(), &mut steps, &learned)), geometry)
 }
 
 /// A global teleport action; `gc` is its effective cost (quick-tele lodestones `QUICK_TELE_LODESTONE_MS`).
@@ -1230,6 +1305,8 @@ struct RouteJob {
     only_actions: bool,
     surge: SurgeConfig,
     dive: DiveConfig,
+    escape: EscapeConfig,
+    hop_model: u32,
     virtual_start_from: Option<(i32, i32, i32)>,
     /// Fresh proven results are indexed for the sub-path cache (unseeded, on-graph start,
     /// cache enabled) — in the blocking task, off the reactor (T3.6).
@@ -1923,6 +2000,8 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
         only_actions: req.options.only_actions,
         surge: req.surge,
         dive: req.dive,
+        escape: req.escape,
+        hop_model: req.hop_model,
         virtual_start_from,
         index_subpath: cur.subpath_cache.is_some() && !used_virtual_start && seed.is_none(),
         danger,
@@ -2419,6 +2498,8 @@ pub struct AreaRouteRequest {
     #[serde(default)] pub options: RouteOptions,
     #[serde(default)] pub surge: SurgeConfig,
     #[serde(default)] pub dive: DiveConfig,
+    #[serde(default)] pub escape: EscapeConfig,
+    #[serde(default = "default_hop_model")] pub hop_model: u32,
     #[serde(default)] pub seed: Option<u64>,
 }
 
@@ -2665,6 +2746,8 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
         only_actions: req.options.only_actions,
         surge: req.surge,
         dive: req.dive,
+        escape: req.escape,
+        hop_model: req.hop_model,
         virtual_start_from: if used_virtual_start { req.start.as_ref().map(|c| (c.wx, c.wy, c.plane)) } else { None },
         // Area results stay out of the shared caches: /route is unaffected.
         index_subpath: false,
@@ -2877,14 +2960,20 @@ mod surge_dive_tests {
 
     fn cfgs(surge: bool, dive: bool) -> (SurgeConfig, DiveConfig) {
         (
-            SurgeConfig { enabled: surge, charges: 2, cooldown_ms: 10200.0 },
+            SurgeConfig { enabled: surge, charges: 2, cooldown_ms: 10200.0, ready_in_ms: vec![] },
             DiveConfig { enabled: dive, available_in_ms: 0.0, cooldown_ms: 10200.0 },
         )
     }
 
+    static NO_ESCAPE: EscapeConfig = EscapeConfig { enabled: false, charges: 1, cooldown_ms: 10200.0, ready_in_ms: Vec::new() };
+
+    fn v1<'a>(s: &'a SurgeConfig, d: &'a DiveConfig) -> HopRequest<'a> {
+        HopRequest { surge: s, dive: d, escape: &NO_ESCAPE, hop_model: crate::hops::HOP_MODEL_V1 }
+    }
+
     fn run(path: Vec<Action>, surge: bool, dive: bool) -> Vec<Action> {
         let (s, d) = cfgs(surge, dive);
-        optimize_with_surge_dive(path, &s, &d, Some((0, 0, 0)), &mut Open, &crate::hop_knowledge::HopKnowledge::default())
+        optimize_with_surge_dive(path, &v1(&s, &d), Some((0, 0, 0)), None, &mut Open, &crate::hop_knowledge::HopKnowledge::default())
     }
 
     fn abilities(actions: &[Action]) -> Vec<(&'static str, [i32; 3], [i32; 3])> {
@@ -3013,6 +3102,64 @@ mod surge_dive_tests {
         assert!(total(&out) < n as f64 * 300.0);
     }
 
+    fn v2_run(path: Vec<Action>, escape: bool, area: Option<&crate::hops::ArrivalArea>) -> Vec<Action> {
+        let (s, d) = cfgs(true, true);
+        let e = EscapeConfig { enabled: escape, charges: 2, cooldown_ms: 10200.0, ready_in_ms: vec![] };
+        let hr = HopRequest { surge: &s, dive: &d, escape: &e, hop_model: crate::hops::HOP_MODEL_V2 };
+        optimize_with_surge_dive(path, &hr, Some((0, 0, 0)), area, &mut Open, &crate::hop_knowledge::HopKnowledge::default())
+    }
+
+    #[test]
+    fn hop_model_defaults_to_2() {
+        let r: RouteRequest = serde_json::from_str(r#"{"start_id": 1, "goal_id": 2}"#).unwrap();
+        assert_eq!(r.hop_model, crate::hops::HOP_MODEL_V2);
+        assert!(!r.escape.enabled, "Escape stays off unless asked");
+        let r: AreaRouteRequest = serde_json::from_str(r#"{"start_id": 1, "goal_tiles": []}"#).unwrap();
+        assert_eq!(r.hop_model, crate::hops::HOP_MODEL_V2);
+        let r: RouteRequest = serde_json::from_str(r#"{"start_id": 1, "goal_id": 2, "hop_model": 1}"#).unwrap();
+        assert_eq!(r.hop_model, crate::hops::HOP_MODEL_V1);
+    }
+
+    /// Model 2: Escape is emitted only when the request enabled it; the actions still walk
+    /// tile by tile from the origin, and they cost less than model 1's.
+    #[test]
+    fn v2_escape_actions_only_when_asked() {
+        let walk = || -> Vec<Action> { (1..=120).map(|x| mv(x, 0)).collect() };
+        let with = v2_run(walk(), true, None);
+        let without = v2_run(walk(), false, None);
+        assert!(abilities(&with).iter().any(|a| a.0 == "escape"), "{:?}", abilities(&with));
+        assert!(abilities(&without).iter().all(|a| a.0 != "escape"));
+        for out in [&with, &without] {
+            let seen = covered_tiles(out, (0, 0, 0));
+            assert_eq!(*seen.last().unwrap(), [120, 0, 0]);
+        }
+        let v1 = run(walk(), true, true);
+        assert!(total(&without) < total(&v1), "{} vs {}", total(&without), total(&v1));
+        assert!(total(&with) < total(&without), "{} vs {}", total(&with), total(&without));
+    }
+
+    /// Model 2 on `/route_area`: a hop into the area ends the walk, and the moves past it go.
+    #[test]
+    fn v2_area_landing_drops_the_rest_of_the_walk() {
+        // The route ends on (30,0), the first tile of an area running on to x = 40.
+        let area = crate::hops::ArrivalArea::new((30..=40).flat_map(|x| (-3..=3).map(move |y| (x, y, 0)))).unwrap();
+        let s = SurgeConfig { enabled: true, charges: 2, cooldown_ms: 10200.0, ready_in_ms: vec![6000.0, 1e9] };
+        let (_, d) = cfgs(false, false);
+        let hr = HopRequest { surge: &s, dive: &d, escape: &NO_ESCAPE, hop_model: crate::hops::HOP_MODEL_V2 };
+        let k = crate::hop_knowledge::HopKnowledge::default();
+        let walk = || -> Vec<Action> { (1..=30).map(|x| mv(x, 0)).collect() };
+        let out = optimize_with_surge_dive(walk(), &hr, Some((0, 0, 0)), Some(&area), &mut Open, &k);
+        let last = out.last().unwrap();
+        let Action::Ability(ab) = last else { panic!("the walk ends with the hop into the area: {:?}", abilities(&out)) };
+        assert!(area.contains((ab.to[0], ab.to[1], ab.to[2])));
+        covered_tiles(&out, (0, 0, 0));
+        assert_eq!((ab.from, ab.to), ([24, 0, 0], [34, 0, 0]));
+        assert_eq!(total(&out), 24.0 * 300.0 + HOP_MS);
+        // Without the area the walk runs on to (30,0).
+        let out = optimize_with_surge_dive(walk(), &hr, Some((0, 0, 0)), None, &mut Open, &k);
+        assert_eq!(out.last().unwrap().to_coords(), (30, 0, 0));
+    }
+
     #[test]
     fn interactions_are_landings_and_keep_their_cost() {
         let mut path: Vec<Action> = (1..=5).map(|x| mv(x, 0)).collect();
@@ -3088,7 +3235,7 @@ mod surge_dive_tests {
         path.push(lodestone(5000.0));
         path.extend((101..=130).map(|x| mv(x, 0)));
         let (s, d) = cfgs(false, true);
-        let out = optimize_with_surge_dive(path, &s, &d, Some((0, 0, 0)), &mut Open, &k);
+        let out = optimize_with_surge_dive(path, &v1(&s, &d), Some((0, 0, 0)), None, &mut Open, &k);
         // (4,800 + 1,200) / 2 = 3,000 ms held after the landing: 10 tiles walked first.
         assert_eq!(abilities(&out)[0].1, [110, 0, 0]);
         // Without learned data the 1.2 s default applies (4 tiles).
