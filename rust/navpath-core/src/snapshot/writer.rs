@@ -3,7 +3,9 @@ use std::{fs::File, io::{BufWriter, Write}, path::Path};
 #[cfg(not(target_endian = "little"))]
 use byteorder::{ByteOrder, LittleEndian};
 
-use super::manifest::{align_up, Manifest, SnapshotCounts, ALT_FORMAT_PACKED, ALT_FORMAT_U16, ALT_QUANTUM_MS, ALT_SECTION_ALIGN, MANIFEST_OFFSET_COUNT, SNAPSHOT_VERSION};
+use rayon::prelude::*;
+
+use super::manifest::{align_up, Manifest, SnapshotCounts, ALT_FORMAT_BLOCKS, ALT_FORMAT_PACKED, ALT_FORMAT_U16, ALT_QUANTUM_MS, ALT_SECTION_ALIGN, MANIFEST_OFFSET_COUNT, SNAPSHOT_VERSION};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WriterError {
@@ -29,7 +31,12 @@ struct HashingWriter<W: Write> {
 
 impl<W: Write> HashingWriter<W> {
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), WriterError> {
-        self.hasher.update(bytes);
+        // Above this size hashing on several threads beats one.
+        if bytes.len() >= 1 << 20 {
+            self.hasher.update_rayon(bytes);
+        } else {
+            self.hasher.update(bytes);
+        }
         self.inner.write_all(bytes)?;
         self.written += bytes.len() as u64;
         Ok(())
@@ -112,7 +119,6 @@ impl<W: Write> HashingWriter<W> {
 }
 
 /// ALT section encoding to write (see [`super::alt_pack`]).
-#[cfg(feature = "builder")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AltFormat {
     /// Plain interleaved u16 quanta.
@@ -120,10 +126,11 @@ pub enum AltFormat {
     U16,
     /// Clustered u8 offsets from per-cluster u16 bases.
     Packed,
+    /// Exact 4x4-tile blocks (see [`super::alt_blocks`]).
+    Blocks,
 }
 
 /// Writer options beyond the section data.
-#[cfg(feature = "builder")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WriteOptions {
     pub alt_format: AltFormat,
@@ -134,7 +141,6 @@ pub struct WriteOptions {
 /// in key order); the walk graph is CSR with a per-slot diagonal bitmap; `lm_tab` is
 /// the interleaved quantized ALT table `[node][landmark][fw,bw]` (u16 quanta, 0xFFFF =
 /// unreachable) — the writer encodes it per [`WriteOptions::alt_format`].
-#[cfg(feature = "builder")]
 pub struct SnapshotSections<'a> {
     pub coords_packed: &'a [u32],
     pub walk_offsets: &'a [u32],
@@ -162,13 +168,45 @@ pub struct SnapshotSections<'a> {
 
 /// Write a snapshot with the plain u16 ALT table (the historical entry point; the file
 /// is written in the CURRENT format version).
-#[cfg(feature = "builder")]
 pub fn write_snapshot_v8(path: impl AsRef<Path>, s: &SnapshotSections) -> Result<WriteResult, WriterError> {
     write_snapshot(path, s, &WriteOptions::default())
 }
 
-#[cfg(feature = "builder")]
-pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &WriteOptions) -> Result<WriteResult, WriterError> {
+/// Section placement of an image: the finished manifest and the file length.
+struct Layout {
+    manifest: Manifest,
+    offs: [u64; MANIFEST_OFFSET_COUNT],
+    file_len: u64,
+    alt: AltSection,
+}
+
+/// The ALT section as it will be written.
+pub(super) enum AltSection {
+    /// `SnapshotSections::lm_tab` itself.
+    Plain,
+    /// Cluster records, then the exception list.
+    Packed(Vec<u8>, Vec<u8>),
+    Blocks(Vec<u8>),
+}
+
+impl AltSection {
+    pub(super) fn encode(tab: &[u16], keys: &[u32], landmarks: usize, format: AltFormat) -> Result<Self, WriterError> {
+        if tab.len() != keys.len() * landmarks * 2 {
+            return Err(WriterError::LengthMismatch("lm_tab"));
+        }
+        Ok(match format {
+            AltFormat::U16 => AltSection::Plain,
+            AltFormat::Packed => {
+                let (records, exceptions) = super::alt_pack::pack_alt_parts(tab, keys.len(), landmarks);
+                AltSection::Packed(records, exceptions)
+            }
+            AltFormat::Blocks => AltSection::Blocks(super::alt_blocks::pack_blocks(tab, keys, landmarks)),
+        })
+    }
+}
+
+/// `alt` replaces `s.lm_tab` unless it is [`AltSection::Plain`].
+fn layout(s: &SnapshotSections, alt: AltSection) -> Result<Layout, WriterError> {
     let n = s.coords_packed.len();
     let e = s.walk_dst.len();
     let m = s.macro_src.len();
@@ -189,22 +227,16 @@ pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &Write
     {
         return Err(WriterError::LengthMismatch("macro arrays"));
     }
-    if s.lm_tab.len() != n * lm * 2 {
-        return Err(WriterError::LengthMismatch("lm_tab"));
-    }
     if s.coords_packed.windows(2).any(|w| w[0] >= w[1]) {
         return Err(WriterError::LengthMismatch("coords_packed must be strictly ascending"));
     }
-    let (packed_alt, alt_exceptions): (Option<Vec<u8>>, u32) = match opts.alt_format {
-        AltFormat::U16 => (None, 0),
-        AltFormat::Packed => {
-            let (bytes, exc) = super::alt_pack::pack_alt(s.lm_tab, n, lm);
-            (Some(bytes), exc)
+    let (alt_format, alt_exceptions, lm_bytes) = match &alt {
+        AltSection::Plain => (ALT_FORMAT_U16, 0, n * lm * 4),
+        AltSection::Packed(r, e) => (ALT_FORMAT_PACKED, e.len() / super::alt_pack::EXCEPTION_BYTES, r.len() + e.len()),
+        AltSection::Blocks(b) => {
+            let records = b.len() - super::alt_blocks::directory_bytes(n, lm);
+            (ALT_FORMAT_BLOCKS, records / super::alt_blocks::UNIT, b.len())
         }
-    };
-    let lm_bytes = match &packed_alt {
-        Some(p) => p.len() as u64,
-        None => (n * lm * 4) as u64,
     };
     if s.fairy_cost_ms.len() != fr || s.fairy_meta_offs.len() != fr || s.fairy_meta_lens.len() != fr {
         return Err(WriterError::LengthMismatch("fairy arrays"));
@@ -237,7 +269,7 @@ pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &Write
         s.macro_meta_blob.len() as u64,
         (s.req_tags.len() * 4) as u64,
         (lm * 4) as u64,              // landmarks
-        lm_bytes,                     // lm_tab
+        lm_bytes as u64,              // lm_tab
         (fr * 4) as u64,              // fairy_nodes
         (fr * 4) as u64,              // fairy_cost_ms
         (fr * 4) as u64,              // fairy_meta_offs
@@ -263,8 +295,8 @@ pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &Write
         version: SNAPSHOT_VERSION,
         counts,
         alt_quantum_ms: ALT_QUANTUM_MS,
-        alt_format: if packed_alt.is_some() { ALT_FORMAT_PACKED } else { ALT_FORMAT_U16 },
-        alt_exceptions,
+        alt_format,
+        alt_exceptions: alt_exceptions as u32,
         off_coords: offs[0],
         off_walk_offsets: offs[1],
         off_walk_dst: offs[2],
@@ -287,23 +319,53 @@ pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &Write
         off_fairy_meta_lens: offs[19],
         off_fairy_meta_blob: offs[20],
     };
-    let header = manifest.write_header();
+    Ok(Layout { manifest, offs, file_len: cur + 32, alt })
+}
 
-    // Write to a temp file and rename into place: overwriting the target in place would
-    // truncate an inode that a running service (or bench) still has mmap'd, turning its
-    // next page access into SIGBUS. Rename keeps the old inode alive until unmapped.
-    let path = path.as_ref();
-    let tmp_path = {
-        let mut os = path.as_os_str().to_os_string();
-        os.push(".tmp");
-        std::path::PathBuf::from(os)
-    };
-    let file = File::create(&tmp_path)?;
-    let mut w = HashingWriter {
-        inner: BufWriter::with_capacity(4 * 1024 * 1024, file),
-        hasher: blake3::Hasher::new(),
-        written: 0,
-    };
+pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &WriteOptions) -> Result<WriteResult, WriterError> {
+    let l = layout(s, AltSection::encode(s.lm_tab, s.coords_packed, s.landmarks.len(), opts.alt_format)?)?;
+    replace_file(path.as_ref(), |file| {
+        let mut out = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let hash = write_image(&mut out, s, &l)?;
+        out.flush()?;
+        Ok(WriteResult { manifest: l.manifest, hash })
+    })
+}
+
+/// The image [`write_snapshot`] would write, in anonymous memory (huge pages requested).
+pub(super) fn snapshot_image(s: &SnapshotSections, alt: AltSection) -> Result<(memmap2::Mmap, [u8; 32]), WriterError> {
+    let l = layout(s, alt)?;
+    let mut map = memmap2::MmapMut::map_anon(l.file_len as usize)?;
+    #[cfg(target_os = "linux")]
+    let _ = map.advise(memmap2::Advice::HugePage);
+    // Fault the pages in from several threads: zeroing (and finding) huge pages from the
+    // one writing thread took longer than everything else here together.
+    map.par_chunks_mut(2 << 20).for_each(|chunk| chunk.iter_mut().step_by(4096).for_each(|b| *b = 0));
+    let hash = write_image(&mut &mut map[..], s, &l)?;
+    Ok((map.make_read_only()?, hash))
+}
+
+/// Write to a temp file and rename into place: overwriting the target in place would
+/// truncate an inode that a running service (or bench) still has mmap'd, turning its
+/// next page access into SIGBUS. Rename keeps the old inode alive until unmapped.
+pub(super) fn replace_file<T>(path: &Path, write: impl FnOnce(&mut File) -> Result<T, WriterError>) -> Result<T, WriterError> {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    let tmp_path = std::path::PathBuf::from(os);
+    let mut file = File::create(&tmp_path)?;
+    let out = write(&mut file)?;
+    // Durable before it becomes visible: a crash after the rename must not leave a
+    // zero-filled or truncated snapshot under the served name.
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, path)?;
+    Ok(out)
+}
+
+fn write_image<W: Write>(out: W, s: &SnapshotSections, l: &Layout) -> Result<[u8; 32], WriterError> {
+    let offs = &l.offs;
+    let header = l.manifest.write_header();
+    let mut w = HashingWriter { inner: out, hasher: blake3::Hasher::new(), written: 0 };
     w.write_bytes(&header)?;
 
     w.pad_to(offs[0])?;
@@ -337,9 +399,13 @@ pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &Write
     w.pad_to(offs[14])?;
     w.write_u32s(s.landmarks)?;
     w.pad_to(offs[15])?;
-    match &packed_alt {
-        Some(p) => w.write_bytes(p)?,
-        None => w.write_u16s(s.lm_tab)?,
+    match &l.alt {
+        AltSection::Plain => w.write_u16s(s.lm_tab)?,
+        AltSection::Packed(records, exceptions) => {
+            w.write_bytes(records)?;
+            w.write_bytes(exceptions)?;
+        }
+        AltSection::Blocks(section) => w.write_bytes(section)?,
     }
     w.pad_to(offs[16])?;
     w.write_u32s(s.fairy_nodes)?;
@@ -352,15 +418,7 @@ pub fn write_snapshot(path: impl AsRef<Path>, s: &SnapshotSections, opts: &Write
     w.pad_to(offs[20])?;
     w.write_bytes(s.fairy_meta_blob)?;
 
-    let hash = w.hasher.finalize();
-    let hash_bytes: [u8; 32] = (*hash.as_bytes()).try_into().unwrap();
-    w.inner.write_all(&hash_bytes)?;
-    w.inner.flush()?;
-    // Durable before it becomes visible: a crash after the rename must not leave a
-    // zero-filled or truncated snapshot under the served name.
-    w.inner.get_ref().sync_all()?;
-    drop(w);
-    std::fs::rename(&tmp_path, path)?;
-
-    Ok(WriteResult { manifest, hash: hash_bytes })
+    let hash: [u8; 32] = *w.hasher.finalize().as_bytes();
+    w.inner.write_all(&hash)?;
+    Ok(hash)
 }

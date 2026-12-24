@@ -18,6 +18,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use navpath_core::eligibility::{fnv1a32, EligibilityMask};
+use navpath_core::engine::canonical::TileBox;
 use navpath_core::Snapshot;
 
 use crate::engine_adapter::GlobalTeleport;
@@ -231,6 +232,10 @@ pub struct Anchored {
     pub sources: Vec<u32>,
     pub offsets: Vec<u32>,
     pub dests: Vec<(u32, f32)>,
+    /// The areas the sources lie in (the engine's jumps stop inside them).
+    pub boxes: Vec<TileBox>,
+    /// Every distinct destination with its cheapest cost.
+    pub landings: Vec<(u32, f32)>,
     /// (component of source, component of destination), sorted + deduped.
     pub comp_edges: Vec<(u16, u16)>,
 }
@@ -247,12 +252,17 @@ impl Anchored {
 pub fn build_anchored(snap: &Snapshot, gated: &[GatedGlobal]) -> Anchored {
     let nodes = snap.counts().nodes;
     let mut edges: Vec<(u32, u32, f32)> = Vec::new();
+    let mut boxes: Vec<TileBox> = Vec::new();
     for g in gated {
         if g.dst >= nodes {
             continue;
         }
         let Some(first) = g.area_sets.first() else { continue };
         for a in first {
+            let b = TileBox { plane: a.plane, x0: a.min_x, y0: a.min_y, x1: a.max_x, y1: a.max_y };
+            if !boxes.contains(&b) {
+                boxes.push(b);
+            }
             let mut found = 0usize;
             for y in a.min_y..=a.max_y {
                 for x in a.min_x..=a.max_x {
@@ -278,7 +288,7 @@ pub fn build_anchored(snap: &Snapshot, gated: &[GatedGlobal]) -> Anchored {
     });
     edges.dedup_by(|b, a| a.0 == b.0 && a.1 == b.1);
 
-    let mut out = Anchored::default();
+    let mut out = Anchored { boxes, ..Anchored::default() };
     for &(s, d, w) in &edges {
         if out.sources.last() != Some(&s) {
             out.sources.push(s);
@@ -287,6 +297,12 @@ pub fn build_anchored(snap: &Snapshot, gated: &[GatedGlobal]) -> Anchored {
         out.dests.push((d, w));
     }
     out.offsets.push(out.dests.len() as u32);
+    for &(d, w) in &out.dests {
+        match out.landings.iter_mut().find(|l| l.0 == d) {
+            Some(l) => l.1 = l.1.min(w),
+            None => out.landings.push((d, w)),
+        }
+    }
     if out.sources.is_empty() {
         out.offsets.clear();
     }

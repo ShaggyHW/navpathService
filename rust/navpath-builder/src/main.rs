@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::Parser;
 use rusqlite::{Connection, OpenFlags};
-use tracing::{error, info};
+use tracing::info;
 use tracing_subscriber::FmtSubscriber;
 
-use navpath_core::snapshot::{pack_coord, write_snapshot, AltFormat, SnapshotSections, WriteOptions};
+use navpath_core::snapshot::{pack_coord, write_compact, write_snapshot, AltFormat, CompactOptions, SnapshotSections, WriteOptions};
 
 use navpath_builder::build;
 use build::chains::flatten_all_chains;
@@ -59,16 +59,20 @@ struct Args {
     #[arg(long = "landmark-strategy", value_enum, default_value_t = LandmarkStrategy::Scc)]
     landmark_strategy: LandmarkStrategy,
 
+    /// Write the compact format (~0.3 MB; the service expands it when it loads) instead of
+    /// the full image.
+    #[arg(long = "compact", default_value_t = false)]
+    compact: bool,
+
     /// SCC strategy only: give every weakly disconnected component local landmarks,
     /// written into the main landmarks' columns (no extra table bytes).
     #[arg(long = "local-fill", default_value_t = true, action = clap::ArgAction::Set)]
     local_fill: bool,
 
-    /// ALT table encoding. `packed` (default): per-16-node-cluster u16 bases plus u8
-    /// offsets, with an exact-value exception list — 35% smaller snapshot, ~1.8-2x faster
-    /// cold-cache queries, warm speed and pop counts within noise of `u16` (costs are
-    /// always optimal). `u16`: the plain interleaved table.
-    #[arg(long = "alt-format", value_enum, default_value_t = AltFormatArg::Packed)]
+    /// ALT table encoding. `blocks` (default): exact values in 4x4-tile blocks, about a
+    /// third of the plain table's size. `packed`: u8 offsets in 16-node clusters, about
+    /// 60% of it. `u16`: the plain interleaved table. Route costs are the same with each.
+    #[arg(long = "alt-format", value_enum, default_value_t = AltFormatArg::Blocks)]
     alt_format: AltFormatArg,
 }
 
@@ -82,6 +86,7 @@ enum LandmarkStrategy {
 enum AltFormatArg {
     U16,
     Packed,
+    Blocks,
 }
 
 // Build a db_row JSON object for the first step of a macro-edge, depending on kind
@@ -727,29 +732,13 @@ fn main() -> Result<()> {
     });
     info!(count = fairy_ring_rows.len(), "loaded fairy rings from SQLite");
 
-    // ALT graph edges: walk + macro + the full fairy-ring clique. Two admissibility
-    // details (the runtime graph must be a SUBSET of this graph, edge-for-edge, with
-    // weights >= the ones used here):
-    //  - fairy hops connect every ring to every other ring at the destination ring's
-    //    cost; per-request eligibility only removes rings, which keeps bounds valid;
-    //  - quick-tele replaces lodestone-first macro edges (kind_first == 2) with
-    //    QUICK_TELE_LODESTONE_MS at query time, so the table graph uses min(w, it) for those.
-    let mut alt_macro_src = macro_src.clone();
-    let mut alt_macro_dst = macro_dst.clone();
-    let mut alt_macro_w: Vec<f32> = macro_w
-        .iter()
-        .zip(macro_kind_first.iter())
-        .map(|(&w, &k)| if k == 2 { w.min(navpath_core::QUICK_TELE_LODESTONE_MS) } else { w })
-        .collect();
-    for a in &fairy_ring_rows {
-        for b in &fairy_ring_rows {
-            if a.node_id != b.node_id {
-                alt_macro_src.push(a.node_id);
-                alt_macro_dst.push(b.node_id);
-                alt_macro_w.push(b.cost);
-            }
-        }
-    }
+    // ALT graph edges: walk + macro + the full fairy-ring clique (see the function's
+    // admissibility notes); a compact snapshot rebuilds the same graph when it loads.
+    let ring_nodes: Vec<u32> = fairy_ring_rows.iter().map(|r| r.node_id).collect();
+    let ring_costs: Vec<f32> = fairy_ring_rows.iter().map(|r| r.cost).collect();
+    let (alt_macro_src, alt_macro_dst, alt_macro_w) = navpath_core::snapshot::compact::table_extra_edges(
+        &macro_src, &macro_dst, &macro_w, &macro_kind_first, &ring_nodes, &ring_costs,
+    );
 
     stage("metadata", t);
 
@@ -850,11 +839,10 @@ fn main() -> Result<()> {
         alt_format: match args.alt_format {
             AltFormatArg::U16 => AltFormat::U16,
             AltFormatArg::Packed => AltFormat::Packed,
+            AltFormatArg::Blocks => AltFormat::Blocks,
         },
     };
-    let res = write_snapshot(
-        &args.out_snapshot,
-        &SnapshotSections {
+    let sections = SnapshotSections {
             coords_packed: &coords_packed,
             walk_offsets,
             walk_dst: walk_csr_dst,
@@ -877,19 +865,15 @@ fn main() -> Result<()> {
             fairy_meta_offs: &fairy_meta_offs,
             fairy_meta_lens: &fairy_meta_lens,
             fairy_meta_blob: &fairy_meta_blob,
-        },
-        &write_opts,
-    );
-
-    match res {
-        Ok(info) => {
-            info!(manifest = ?info.manifest, hash = ?info.hash, "wrote snapshot");
-            stage("write", t);
-        }
-        Err(e) => {
-            error!(error = ?e, "failed to write snapshot");
-            return Err(e.into());
-        }
+    };
+    if args.compact {
+        let (hash, bytes) = write_compact(&args.out_snapshot, &sections, &CompactOptions { alt: alt_cfg, alt_format: write_opts.alt_format })?;
+        info!(bytes, ?hash, "wrote compact snapshot");
+        stage("write", t);
+    } else {
+        let info = write_snapshot(&args.out_snapshot, &sections, &write_opts)?;
+        info!(manifest = ?info.manifest, hash = ?info.hash, "wrote snapshot");
+        stage("write", t);
     }
 
     // Optionally write tiles.bin (compact walk flags order matches nodes_ids)

@@ -37,6 +37,8 @@
 //! Section layout: `[cluster records][exceptions: (node u32, lane u16, value u16) LE,
 //! sorted by (node, lane)]`; the exception count is stored in the snapshot header.
 
+use rayon::prelude::*;
+
 use super::manifest::{ALT_SATURATED, ALT_UNREACHABLE};
 
 /// Nodes per cluster record.
@@ -97,13 +99,23 @@ pub const EXCEPTION_BYTES: usize = 8;
 /// section bytes (cluster records followed by the exception list) and the number of
 /// exceptions.
 pub fn pack_alt(tab: &[u16], nodes: usize, landmarks: usize) -> (Vec<u8>, u32) {
+    let (mut out, exceptions) = pack_alt_parts(tab, nodes, landmarks);
+    out.extend_from_slice(&exceptions);
+    (out, (exceptions.len() / EXCEPTION_BYTES) as u32)
+}
+
+/// [`pack_alt`] with the two halves of the section apart: appending the exceptions to the
+/// ~200 MB of records would copy them all.
+pub fn pack_alt_parts(tab: &[u16], nodes: usize, landmarks: usize) -> (Vec<u8>, Vec<u8>) {
     let s = 2 * landmarks;
     assert_eq!(tab.len(), nodes * s, "plain ALT table size mismatch");
+    if s == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let rec = record_bytes(landmarks);
     let clusters = nodes.div_ceil(ALT_CLUSTER);
     let mut out = vec![0u8; clusters * rec];
-    let mut exceptions: Vec<(u32, u16, u16)> = Vec::new();
-    for (c, r) in out.chunks_mut(rec).enumerate() {
+    let pack_cluster = |c: usize, r: &mut [u8], exceptions: &mut Vec<(u32, u16, u16)>| {
         let first = c * ALT_CLUSTER;
         let last = (first + ALT_CLUSTER).min(nodes);
         let (base_bytes, rows) = r.split_at_mut(2 * s);
@@ -138,16 +150,30 @@ pub fn pack_alt(tab: &[u16], nodes: usize, landmarks: usize) -> (Vec<u8>, u32) {
                 rows[(u - first) * s + lane] = CODE_UNREACH;
             }
         }
-    }
-    exceptions.sort_unstable();
-    let count = u32::try_from(exceptions.len()).expect("ALT exception count exceeds u32");
-    out.reserve(exceptions.len() * EXCEPTION_BYTES);
+    };
+    // Clusters are independent; the sort below makes the exception order deterministic.
+    const JOB: usize = 1024;
+    let parts: Vec<Vec<(u32, u16, u16)>> = out
+        .par_chunks_mut(rec * JOB)
+        .enumerate()
+        .map(|(j, chunk)| {
+            let mut exceptions = Vec::new();
+            for (i, r) in chunk.chunks_mut(rec).enumerate() {
+                pack_cluster(j * JOB + i, r, &mut exceptions);
+            }
+            exceptions
+        })
+        .collect();
+    let mut exceptions = parts.concat();
+    exceptions.par_sort_unstable();
+    u32::try_from(exceptions.len()).expect("ALT exception count exceeds u32");
+    let mut list = Vec::with_capacity(exceptions.len() * EXCEPTION_BYTES);
     for (node, lane, value) in exceptions {
-        out.extend_from_slice(&node.to_le_bytes());
-        out.extend_from_slice(&lane.to_le_bytes());
-        out.extend_from_slice(&value.to_le_bytes());
+        list.extend_from_slice(&node.to_le_bytes());
+        list.extend_from_slice(&lane.to_le_bytes());
+        list.extend_from_slice(&value.to_le_bytes());
     }
-    (out, count)
+    (out, list)
 }
 
 /// Borrowed packed table.

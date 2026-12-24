@@ -131,7 +131,7 @@ impl Recoster {
         let mut macro_w: FxHashMap<(u32, u32), f32> = FxHashMap::default();
         let adj = &ctx.provider.macro_edges;
         for u in 0..adj.nodes as u32 {
-            let (s, e) = (adj.offsets[u as usize] as usize, adj.offsets[u as usize + 1] as usize);
+            let std::ops::Range { start: s, end: e } = adj.row(u);
             for slot in s..e {
                 let data = &ctx.provider.macro_data[slot];
                 if data.reqs.iter().any(|&idx| !mask.is_satisfied(idx)) {

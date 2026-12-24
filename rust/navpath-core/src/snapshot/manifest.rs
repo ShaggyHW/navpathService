@@ -17,7 +17,7 @@ pub const SNAPSHOT_MAGIC: [u8; 4] = *b"NPSS"; // NavPath SnapShot
 //    share pages and cache lines (measured 72% -> 23% of walk edges crossing a 4 KiB
 //    ALT page; 2.6x fewer 2 MiB folios per corridor);
 //  - the ALT section may use the clustered u8 encoding (`alt_format` = 1, see
-//    `alt_pack`), and starts and ends on 2 MiB boundaries so every table page can be
+//    `alt_pack`) or, since 2026-12, exact 4x4-tile blocks (2, see `alt_blocks`), and starts and ends on 2 MiB boundaries so every table page can be
 //    PMD-mapped.
 // v10 (2026-11): walk steps cost 300 ms in all 8 directions (RS3 runs 2 tiles a tick,
 //  diagonal or not) plus a tiny diagonal tie-break (see `walk_diagonal_ms`). The ALT
@@ -30,6 +30,7 @@ pub const SNAPSHOT_VERSION: u32 = 10;
 /// ALT section encodings (`Manifest::alt_format`).
 pub const ALT_FORMAT_U16: u32 = 0;
 pub const ALT_FORMAT_PACKED: u32 = 1;
+pub const ALT_FORMAT_BLOCKS: u32 = 2;
 
 /// Alignment of the ALT section's start and of the section following it (huge page).
 pub const ALT_SECTION_ALIGN: u64 = 2 << 20;
@@ -167,9 +168,10 @@ pub struct Manifest {
     /// every heuristic value (observed in production as weak-h budget exhaustion).
     /// 0.0 in legacy v8 files (header padding) decodes as 64.0.
     pub alt_quantum_ms: f32,
-    /// ALT section encoding: [`ALT_FORMAT_U16`] or [`ALT_FORMAT_PACKED`].
+    /// ALT section encoding: [`ALT_FORMAT_U16`], [`ALT_FORMAT_PACKED`] or [`ALT_FORMAT_BLOCKS`].
     pub alt_format: u32,
     /// Packed format: number of exact-value exception entries after the records.
+    /// ([`ALT_FORMAT_BLOCKS`]: the records' size in [`super::alt_blocks::UNIT`]s.)
     pub alt_exceptions: u32,
     pub off_coords: u64,
     pub off_walk_offsets: u64,
@@ -252,7 +254,7 @@ impl Manifest {
         let alt_quantum_ms = if q > 0.0 && q.is_finite() { q } else { ALT_QUANTUM_MS };
         let alt_format = LittleEndian::read_u32(&header[q0 + 4..q0 + 8]);
         let alt_exceptions = LittleEndian::read_u32(&header[q0 + 8..q0 + 12]);
-        if alt_format != ALT_FORMAT_U16 && alt_format != ALT_FORMAT_PACKED {
+        if alt_format > ALT_FORMAT_BLOCKS {
             return Err(ManifestError::Invalid("unknown ALT table format"));
         }
         Ok(Manifest {
@@ -313,6 +315,8 @@ impl Manifest {
         let (n, l) = (self.counts.nodes as usize, self.counts.landmarks as usize);
         let len = if self.alt_format == ALT_FORMAT_PACKED {
             super::alt_pack::packed_bytes(n, l) + self.alt_exceptions as usize * super::alt_pack::EXCEPTION_BYTES
+        } else if self.alt_format == ALT_FORMAT_BLOCKS {
+            super::alt_blocks::directory_bytes(n, l) + self.alt_exceptions as usize * super::alt_blocks::UNIT
         } else {
             n.saturating_mul(l).saturating_mul(4)
         };

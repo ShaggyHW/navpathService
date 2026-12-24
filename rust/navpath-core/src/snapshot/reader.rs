@@ -15,10 +15,14 @@ pub enum SnapshotError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Manifest(#[from] ManifestError),
+    #[error(transparent)]
+    Compact(#[from] super::compact::CompactError),
 }
 
 pub struct Snapshot {
     mmap: Mmap,
+    /// `mmap` is the image of a compact file, in anonymous memory.
+    expanded: bool,
     manifest: Manifest,
     /// Every [`KEY_SAMPLE_STRIDE`]-th packed coordinate key (heap copy, ~18 KB at 1.17M
     /// nodes): `find_node` binary-searches this L1/L2-resident sample first and then one
@@ -33,7 +37,18 @@ const KEY_SAMPLE_STRIDE: usize = 256;
 impl Snapshot {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SnapshotError> {
         let file = File::open(path)?;
-        let mmap = unsafe { Mmap::map(&file)? };
+        let mut mmap = unsafe { Mmap::map(&file)? };
+        let expanded = mmap.get(..4) == Some(&super::compact::COMPACT_MAGIC[..]);
+        // A compact file is expanded into the image a full file would hold; everything
+        // below then works on either.
+        if expanded {
+            // On its own thread pool: the workers' heaps go back with the threads, instead
+            // of ~200 MB of table scratch staying resident for the process lifetime.
+            mmap = match rayon::ThreadPoolBuilder::new().thread_name(|i| format!("navpath-expand-{i}")).build() {
+                Ok(pool) => pool.install(|| super::compact::expand(&mmap)),
+                Err(_) => super::compact::expand(&mmap),
+            }?;
+        }
         if mmap.len() < Manifest::SIZE {
             return Err(ManifestError::HeaderTooSmall.into());
         }
@@ -75,7 +90,7 @@ impl Snapshot {
             eprintln!("navpath: NAVPATH_ALT_HEAP is retired and ignored");
         }
 
-        let mut snap = Snapshot { mmap, manifest, key_sample: Vec::new() };
+        let mut snap = Snapshot { mmap, expanded, manifest, key_sample: Vec::new() };
         snap.validate_graph()?;
         snap.key_sample = snap.coords_packed().iter().step_by(KEY_SAMPLE_STRIDE).copied().collect();
         Ok(snap)
@@ -105,12 +120,37 @@ impl Snapshot {
         if self.coords_packed().windows(2).any(|w| w[0] >= w[1]) {
             return Err(ManifestError::Invalid("coordinate keys not strictly ascending").into());
         }
+        if let Some(section) = self.lm_blocks() {
+            if !super::alt_blocks::BlockAlt::from_section(section, n, self.manifest.counts.landmarks as usize).is_valid(n) {
+                return Err(ManifestError::Invalid("landmark table row outside its section").into());
+            }
+        }
         Ok(())
     }
 
     /// Byte range of the ALT table section inside the mapping.
     fn lm_range(&self) -> (usize, usize) {
         self.manifest.lm_tab_range()
+    }
+
+    /// Ask the kernel to back the image with huge pages now. The request made when it was
+    /// allocated mostly fails: the expansion's scratch memory holds the free ones until
+    /// it is released. Call after that; ranges that find none simply stay as they are.
+    /// Nothing to do for a file mapping. Returns the bytes converted (or already huge).
+    pub fn collapse_huge(&self) -> usize {
+        let mut done = 0;
+        #[cfg(target_os = "linux")]
+        if self.expanded {
+            const HUGE: usize = 2 << 20;
+            let start = (self.mmap.as_ptr() as usize).next_multiple_of(HUGE);
+            let end = self.mmap.as_ptr() as usize + self.mmap.len();
+            for at in (start..end.saturating_sub(HUGE - 1)).step_by(HUGE) {
+                // SAFETY: a page-aligned range inside our own mapping; collapsing changes
+                // how it is backed, not what it holds.
+                done += (unsafe { libc::madvise(at as *mut libc::c_void, HUGE, libc::MADV_COLLAPSE) } == 0) as usize * HUGE;
+            }
+        }
+        done
     }
 
     /// Populate (prefault readable) `[off, off+len)` of the mapping with
@@ -349,11 +389,21 @@ impl Snapshot {
         Some(&self.mmap[off..off + len])
     }
 
+    /// The exact block ALT table ([`super::alt_blocks`]) when the snapshot stores one.
+    #[inline]
+    pub fn lm_blocks(&self) -> Option<&[u8]> {
+        if self.manifest.alt_format != super::manifest::ALT_FORMAT_BLOCKS {
+            return None;
+        }
+        let (off, len) = self.lm_range();
+        Some(&self.mmap[off..off + len])
+    }
+
     /// Interleaved quantized ALT table: `[node][landmark][fw, bw]` u16 quanta. Empty
-    /// when the snapshot stores the packed encoding (see [`Snapshot::lm_packed`]).
+    /// when the snapshot stores another encoding.
     #[inline]
     pub fn lm_tab(&self) -> &[u16] {
-        if self.manifest.alt_format == super::manifest::ALT_FORMAT_PACKED {
+        if self.manifest.alt_format != super::manifest::ALT_FORMAT_U16 {
             return &[];
         }
         let n = (self.manifest.counts.nodes as usize)

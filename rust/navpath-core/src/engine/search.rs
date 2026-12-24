@@ -523,16 +523,6 @@ fn canonical_ctx<'a>(
     Some((cg, coords, offsets, dst))
 }
 
-/// Hot half of the per-node search state (roadmap 2.10): the fields EVERY probe of a
-/// node reads — stale-pop checks, the ~4-6x-more-common failed relax attempts, and the
-/// bidir meet probe all need only (g, gen). 8 B puts eight records per cache line
-/// (vs four for the fused 16 B record), halving line traffic on exactly those reads.
-#[derive(Clone, Copy)]
-pub struct HotState {
-    pub g: f32,
-    pub gen: u32,
-}
-
 /// Cold half: written only on improvements, read on expansion (arrival direction),
 /// h-cache hits, and reconstruction. `h` caches the ALT heuristic for the node, valid
 /// for the same `gen` as the hot record — a grid node can be relaxed from up to 8
@@ -565,34 +555,17 @@ fn link(parent: u32, dcode: u8) -> u32 {
     }
 }
 
-const EMPTY_HOT: HotState = HotState { g: f32::INFINITY, gen: 0 };
-const EMPTY_COLD: ColdState = ColdState { link: LINK_NONE, h: 0.0 };
+/// Nodes per block of search state. Ids are Morton-ordered, so a block is an 8x8 tile
+/// patch and a search touches few of them.
+const BLOCK: usize = 64;
+/// The state of a node no relaxation reached.
+const EMPTY_COLD: ColdState = ColdState { link: LINK_NONE, h: f32::NAN };
+/// Blocks a context keeps between searches (0.8 MB); a larger search gives its memory
+/// back.
+const RETAIN_BLOCKS: usize = 1024;
 
-/// Heap capacity (entries) a pooled context may keep across searches. A 1.5M-pop flood
-/// grows the heap to tens of MB; without a cap every pooled context would pin its
-/// largest-ever heap for the life of the process.
-const HEAP_RETAIN_ENTRIES: usize = 1 << 20;
-
-/// All-zero bytes are valid, semantically-empty state for BOTH halves: `gen == 0`
-/// never matches the live generation (which starts at 1 and the wrap path re-fills),
-/// so `g`/`link` read as INFINITY/unset through the generation guards, and `h` is
-/// only ever read after `set_g`/relax stamp the record (writing the NAN sentinel
-/// first). Allocating zeroed lets the allocator hand back untouched kernel zero
-/// pages: no multi-MB memset on context creation (the recurring cold-thread p99
-/// spike), and physical commit proportional to the touched search corridor.
-fn zeroed_vec<T>(n: usize) -> Vec<T> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let layout = std::alloc::Layout::array::<T>(n).expect("search state array layout");
-    unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut T;
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Vec::from_raw_parts(ptr, n, n)
-    }
-}
+/// Heap capacity (entries) a pooled context may keep across searches (0.25 MB).
+const HEAP_RETAIN_ENTRIES: usize = 1 << 14;
 
 /// Identity of a budget-stopped search, checked before a `*_resume` call continues it:
 /// the continuation is only bit-identical to a fresh run with the larger budget when
@@ -641,18 +614,26 @@ fn seeds_fingerprint(seeds: &[(u32, f32)]) -> u64 {
     h
 }
 
+/// Per-search state: g, parent link and cached heuristic of the nodes reached so far.
+///
+/// Stored in blocks of [`BLOCK`] nodes that exist only once a search reaches them, behind a
+/// small table with one entry per block of the map. A context therefore costs memory for
+/// what its largest recent search touched (tens of KB for most) instead of 16 bytes for
+/// every node, and successive searches reuse the same, cache-warm blocks.
 pub struct SearchContext {
-    pub hot: Vec<HotState>,
-    pub cold: Vec<ColdState>,
-    pub generation: u32,
+    nodes: usize,
+    /// Per block of nodes: its slot in `g` / `cold`; 0 = not reached. Slot 0 is a shared
+    /// all-empty block, so reads need no check.
+    slots: Vec<u32>,
+    /// The blocks with a slot, for clearing `slots`.
+    used: Vec<u32>,
+    /// Best known cost (infinite = not reached), apart from the rest: the stale checks and
+    /// failed relaxations, most of all accesses, need only this.
+    g: Vec<f32>,
+    cold: Vec<ColdState>,
+    /// Counts searches; ties a stopped bidirectional search to its backward context.
+    generation: u32,
     pub open: BinaryHeap<Key>,
-    /// Per-64-node-block generation stamp: `blk[v >> 6] == generation` whenever ANY node
-    /// of the block has been stamped this search. Bidirectional relaxations probe the
-    /// OTHER side's g on every improvement; this 1/64-size array (~73 KB per 1.17M nodes,
-    /// L2-resident) answers "certainly unvisited" for the vast majority of probes
-    /// without the random DRAM read of the other side's hot record. A pure filter, so
-    /// results are bit-identical.
-    pub blk: Vec<u32>,
     /// Continuation state of the last search when it stopped on its pop budget.
     resume: Option<ResumeState>,
 }
@@ -664,59 +645,82 @@ impl SearchContext {
             "search state packs parent ids into {LINK_ID_BITS} bits; {nodes} nodes is too many"
         );
         Self {
-            hot: zeroed_vec(nodes),
-            cold: zeroed_vec(nodes),
+            nodes,
+            slots: vec![0; nodes.div_ceil(BLOCK)],
+            used: Vec::new(),
+            g: vec![f32::INFINITY; BLOCK],
+            cold: vec![EMPTY_COLD; BLOCK],
             generation: 1,
             open: BinaryHeap::with_capacity(1024),
-            blk: zeroed_vec(nodes.div_ceil(64)),
             resume: None,
         }
     }
 
-    /// Make every page of the state arrays resident (they are allocated as untouched
-    /// zero pages and would otherwise fault in during the first search that walks
-    /// them). Writes a zero to one byte per page, so the all-zero empty-state
-    /// invariant is preserved and the pool can pre-warm contexts at startup instead
-    /// of paying the fault storm (and, under THP direct compaction, 100+ ms stalls)
-    /// inside the first request on each blocking thread.
-    pub fn prefault(&mut self) {
-        const PAGE: usize = 4096;
-        fn touch<T>(v: &mut Vec<T>) {
-            let bytes = std::mem::size_of_val(v.as_slice());
-            let base = v.as_mut_ptr() as *mut u8;
-            let mut off = 0;
-            while off < bytes {
-                // SAFETY: `off < bytes`, so the pointer stays inside the allocation;
-                // the page is zero already (or holds live state whose byte at this
-                // offset is being rewritten with its own value only when the array is
-                // freshly zeroed, which is the only time prefault is called).
-                unsafe { std::ptr::write_volatile(base.add(off), 0u8) };
-                off += PAGE;
-            }
+    pub fn reset(&mut self, nodes: usize) {
+        if self.nodes != nodes {
+            *self = Self::new(nodes);
+            return;
         }
-        touch(&mut self.hot);
-        touch(&mut self.cold);
-        touch(&mut self.blk);
+        self.generation = self.generation.wrapping_add(1);
+        for b in self.used.drain(..) {
+            self.slots[b as usize] = 0;
+        }
+        self.g.truncate(BLOCK);
+        self.cold.truncate(BLOCK);
+        if self.open.capacity() > HEAP_RETAIN_ENTRIES {
+            self.open = BinaryHeap::with_capacity(1024);
+        } else {
+            self.open.clear();
+        }
+        self.resume = None;
     }
 
-    pub fn reset(&mut self, nodes: usize) {
-        if self.hot.len() != nodes {
-            *self = Self::new(nodes);
-        } else {
-            self.generation = self.generation.wrapping_add(1);
-            if self.generation == 0 {
-                self.hot.fill(EMPTY_HOT);
-                self.cold.fill(EMPTY_COLD);
-                self.blk.fill(0);
-                self.generation = 1;
-            }
-            if self.open.capacity() > HEAP_RETAIN_ENTRIES {
-                self.open = BinaryHeap::with_capacity(1024);
-            } else {
-                self.open.clear();
-            }
-            self.resume = None;
+    /// For a context no search is using any more: give back what an unusually large search
+    /// allocated. A search stopped on its budget can no longer be resumed.
+    pub fn trim(&mut self) {
+        self.resume = None;
+        if self.g.capacity() > RETAIN_BLOCKS * BLOCK || self.open.capacity() > HEAP_RETAIN_ENTRIES {
+            self.reset(self.nodes);
+            self.open = BinaryHeap::with_capacity(1024);
+            self.used.shrink_to(RETAIN_BLOCKS);
+            self.g.shrink_to(BLOCK);
+            self.cold.shrink_to(BLOCK);
         }
+    }
+
+    /// Position of node `u` in `g` / `cold`; in the empty block when it has none.
+    #[inline(always)]
+    fn at(&self, u: usize) -> usize {
+        self.slots[u / BLOCK] as usize * BLOCK + u % BLOCK
+    }
+
+    /// [`SearchContext::at`], giving the node's block a slot first when it has none.
+    #[inline(always)]
+    fn claim(&mut self, u: usize) -> usize {
+        if self.slots[u / BLOCK] == 0 {
+            self.add_block(u / BLOCK);
+        }
+        self.at(u)
+    }
+
+    #[inline(never)]
+    fn add_block(&mut self, block: usize) {
+        self.used.push(block as u32);
+        self.slots[block] = self.used.len() as u32;
+        self.g.resize(self.g.len() + BLOCK, f32::INFINITY);
+        self.cold.resize(self.cold.len() + BLOCK, EMPTY_COLD);
+    }
+
+    /// Whether any node of `u`'s block was reached.
+    #[inline(always)]
+    fn near_reached(&self, u: usize) -> bool {
+        self.slots[u / BLOCK] != 0
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, u: u32) {
+        let i = self.slots.get(u as usize / BLOCK).map_or(0, |&s| s as usize * BLOCK + u as usize % BLOCK);
+        prefetch_node(&self.g, i as u32);
     }
 
     /// Whether the last search on this context stopped on its pop budget and can be
@@ -727,55 +731,48 @@ impl SearchContext {
 
     #[inline(always)]
     pub fn get_g(&self, u: usize) -> f32 {
-        let st = self.hot[u];
-        if st.gen == self.generation { st.g } else { f32::INFINITY }
+        self.g[self.at(u)]
     }
 
     #[inline(always)]
     pub fn set_g(&mut self, u: usize, val: f32) {
-        let gen = self.generation;
-        if self.hot[u].gen != gen {
-            self.hot[u].gen = gen;
-            self.cold[u].h = f32::NAN; // h not yet computed this query
-            self.blk[u >> 6] = gen;
-        }
-        self.hot[u].g = val;
+        let i = self.claim(u);
+        self.g[i] = val;
         // Seeds have no grid parent (used by seeding paths only, never the hot loop).
-        self.cold[u].link = LINK_NONE;
+        self.cold[i].link = LINK_NONE;
     }
 
     #[inline(always)]
     pub fn set_parent(&mut self, u: usize, p: u32) {
-        // Assume set_g was called first to init generation
-        self.cold[u].link = link(p, 0);
+        self.set_link(u, p, 0);
     }
 
-    /// Parent plus arrival direction code (see [`ColdState::link`]).
+    /// Parent plus arrival direction code (see [`ColdState::link`]) of a node `set_g` was
+    /// called for.
     #[inline(always)]
     fn set_link(&mut self, u: usize, p: u32, dcode: u8) {
-        self.cold[u].link = link(p, dcode);
+        let i = self.at(u);
+        self.cold[i].link = link(p, dcode);
     }
 
     #[inline(always)]
     pub fn get_parent(&self, u: usize) -> u32 {
-        if self.hot[u].gen != self.generation {
-            return u32::MAX;
-        }
-        let id = self.cold[u].link & LINK_ID_MASK;
+        let id = self.cold[self.at(u)].link & LINK_ID_MASK;
         if id == LINK_ID_MASK { u32::MAX } else { id }
     }
 
-    /// Arrival direction code of a node stamped this search (0 = entry arrival).
+    /// Arrival direction code of a node reached this search (0 = entry arrival).
     #[inline(always)]
     fn link_code(&self, u: usize) -> u8 {
-        (self.cold[u].link >> LINK_ID_BITS) as u8
+        (self.cold[self.at(u)].link >> LINK_ID_BITS) as u8
     }
 
-    /// Cached heuristic for a node already stamped by `set_g` this query; computes and
-    /// stores it on first use (NAN marks "not yet computed").
+    /// Cached heuristic for a node already reached this search; computes and stores it on
+    /// first use (NAN marks "not yet computed").
     #[inline(always)]
     fn h_cached(&mut self, u: usize, compute: impl FnOnce() -> f32) -> f32 {
-        let st = &mut self.cold[u];
+        let i = self.at(u);
+        let st = &mut self.cold[i];
         if st.h.is_nan() {
             st.h = compute();
         }
@@ -824,6 +821,17 @@ pub struct ExtraEdges<'a> {
     pub anchored_offsets: std::borrow::Cow<'a, [u32]>,
     /// (dst, cost) per anchored source, in CSR order.
     pub anchored_dests: std::borrow::Cow<'a, [(u32, f32)]>,
+    /// Tile rectangles that together contain every anchored source. Jumps stop inside
+    /// them, so a search with anchored hops can use jump points; without them (or without
+    /// jump tables) it expands tile by tile.
+    pub anchored_boxes: std::borrow::Cow<'a, [TileBox]>,
+    /// Every distinct anchored destination with its cheapest hop: what the heuristic cap
+    /// needs, without scoring a landing once per source. Empty = use `anchored_dests`.
+    pub anchored_landings: std::borrow::Cow<'a, [(u32, f32)]>,
+    /// `global` ordered by cost. A unidirectional search then takes each one up only when
+    /// its frontier reaches that cost, so a short walk scores none of them; the pops and
+    /// the result are the same. Empty = relax all of `global` at the start.
+    pub global_by_cost: std::borrow::Cow<'a, [(u32, f32)]>,
 }
 
 impl Default for ExtraEdges<'_> {
@@ -836,6 +844,9 @@ impl Default for ExtraEdges<'_> {
             anchored_sources: std::borrow::Cow::Borrowed(&[]),
             anchored_offsets: std::borrow::Cow::Borrowed(&[]),
             anchored_dests: std::borrow::Cow::Borrowed(&[]),
+            anchored_boxes: std::borrow::Cow::Borrowed(&[]),
+            anchored_landings: std::borrow::Cow::Borrowed(&[]),
+            global_by_cost: std::borrow::Cow::Borrowed(&[]),
         }
     }
 }
@@ -899,7 +910,7 @@ impl FairyFilter {
 fn expand_jumps(
     path: &[u32],
     path_g: &[f32],
-    cold: &[ColdState],
+    ctx: &SearchContext,
     cg: &CanonicalGrid,
     offsets: &[u32],
     dst: &[u32],
@@ -914,7 +925,7 @@ fn expand_jumps(
     out_g.push(path_g[0]);
     for i in 1..path.len() {
         let (a, b) = (path[i - 1], path[i]);
-        let dcode = (cold[b as usize].link >> LINK_ID_BITS) as u8;
+        let dcode = ctx.link_code(b as usize);
         if dcode == 0 {
             out.push(b);
             out_g.push(path_g[i]);
@@ -975,6 +986,13 @@ pub struct EngineView<'a> {
 }
 
 impl<'a> EngineView<'a> {
+    /// Whether a unidirectional search over `cg` can expand jump points with this view's
+    /// extra edges.
+    pub fn jps_usable(&self, cg: &CanonicalGrid) -> bool {
+        cg.has_jps()
+            && (!self.extra.has_anchored() || (!self.extra.anchored_boxes.is_empty() && !cg.jump_dist.is_empty()))
+    }
+
     /// Heuristic cap for a search carrying anchored hops (see [`ExtraEdges`]): the
     /// cheapest `w + h(dst)` over every anchored hop, less 1 ms so the capped bound stays
     /// strictly below the true remaining cost at non-goal nodes (the ALT rows keep one
@@ -982,7 +1000,8 @@ impl<'a> EngineView<'a> {
     /// plain heuristic is untouched. `h` is the uncapped per-search heuristic.
     pub fn anchored_bound(&self, h: &impl Fn(u32) -> f32) -> f32 {
         let mut cap = f32::INFINITY;
-        for &(dst, w) in self.extra.anchored_dests.iter() {
+        let landings = if self.extra.anchored_landings.is_empty() { &self.extra.anchored_dests } else { &self.extra.anchored_landings };
+        for &(dst, w) in landings.iter() {
             if (dst as usize) < self.nodes {
                 cap = cap.min(w + h(dst));
             }
@@ -1148,9 +1167,10 @@ impl<'a> EngineView<'a> {
         let bucket = params.bucket_ms;
         // Penalized pricing is non-uniform: no canonical pruning, no jump points.
         let canon = if J::PENALIZED { None } else { canonical_ctx(self, params.seed) };
-        // Anchored hops leave from ordinary tiles (bank tiles) that jump points skip
-        // over, so a search carrying any runs plain/canonical expansion instead.
-        let jps = self.jps && !self.extra.has_anchored() && canon.is_some_and(|(cg, ..)| cg.has_jps());
+        // Anchored hops leave from ordinary tiles (bank tiles) that jump points would skip:
+        // jumps stop inside `anchored_boxes`, exactly as they do for a goal set.
+        let jps = self.jps && canon.is_some_and(|(cg, ..)| self.jps_usable(cg));
+        let boxed = jps && (gt.single().is_none() || self.extra.has_anchored());
         let tag = QueryTag {
             bidir: false,
             origin,
@@ -1216,7 +1236,11 @@ impl<'a> EngineView<'a> {
         };
         // Goal-set jumps stop on entering the goals' bounding boxes instead.
         let goal_boxes: Vec<TileBox> = match canon {
-            Some((_, coords, _, _)) if jps && gt.single().is_none() => goal_boxes(coords, gt.nodes()),
+            Some((_, coords, _, _)) if boxed => {
+                let mut b = goal_boxes(coords, gt.nodes());
+                b.extend_from_slice(&self.extra.anchored_boxes);
+                b
+            }
             _ => Vec::new(),
         };
         // Cheapest g over the goal nodes (the incumbent).
@@ -1226,6 +1250,34 @@ impl<'a> EngineView<'a> {
                 None => gt.nodes().iter().map(|&g| ctx.get_g(g as usize)).fold(f32::INFINITY, f32::min),
             }
         };
+
+        // Global teleports cost the same from every node, so taking one at the start
+        // (g = 0) dominates taking it anywhere later. Each is relaxed exactly once, from
+        // the start, instead of being merged into every pop's neighbor stream.
+        //
+        // With the list ordered by cost that happens just before the frontier reaches the
+        // cost: a landing's f is at least its w, so until then it could not pop, and any
+        // path found to it at g >= w has f >= w and cannot have popped either. On equal
+        // cost the teleport takes over the parent link, as if it had been there first.
+        let by_cost = origin.is_some() && self.extra.global_by_cost.len() == self.extra.global.len();
+        let globals: &[(u32, f32)] = if by_cost { &self.extra.global_by_cost } else { &self.extra.global };
+        let seed_global = |ctx: &mut SearchContext, start_id: u32, dst: u32, w: f32| {
+            if dst as usize >= n { return; }
+            let w_jittered = jit.w(start_id, dst, w);
+            let known = ctx.get_g(dst as usize);
+            if w_jittered <= known {
+                ctx.set_g(dst as usize, w_jittered);
+                ctx.set_link(dst as usize, start_id, arr(start_id, dst));
+            }
+            if w_jittered < known {
+                let hv = ctx.h_cached(dst as usize, || h(dst));
+                if hv.is_finite() {
+                    ctx.open.push(Key::new_bucketed(w_jittered + hv, w_jittered, dst, bucket));
+                }
+            }
+        };
+        // Entries of `globals` not relaxed yet start here.
+        let mut next_global = globals.len();
 
         let mut pops: u32;
         // Incumbent-bound push pruning: g(goal) can be finite from pop zero (a global
@@ -1254,19 +1306,9 @@ impl<'a> EngineView<'a> {
                     ctx.open.push(Key::new_bucketed(h_start, 0.0, start_id, bucket));
                 }
 
-                // Global teleports cost the same from every node, so taking one at the
-                // start (g = 0) dominates taking it anywhere later. Relax them all exactly
-                // once here instead of merging them into every pop's neighbor stream.
-                for &(dst, w) in self.extra.global.iter() {
-                    if dst as usize >= n { continue; }
-                    let w_jittered = jit.w(start_id, dst, w);
-                    if w_jittered < ctx.get_g(dst as usize) {
-                        ctx.set_g(dst as usize, w_jittered);
-                        ctx.set_link(dst as usize, start_id, arr(start_id, dst));
-                        let hv = ctx.h_cached(dst as usize, || h(dst));
-                        if hv.is_finite() {
-                            ctx.open.push(Key::new_bucketed(w_jittered + hv, w_jittered, dst, bucket));
-                        }
+                if !by_cost {
+                    for &(dst, w) in globals {
+                        seed_global(ctx, start_id, dst, w);
                     }
                 }
             }
@@ -1285,6 +1327,15 @@ impl<'a> EngineView<'a> {
             }
             pops = 0;
             incumbent = goals_min_g(ctx);
+            if let (true, Some(start_id)) = (by_cost, origin) {
+                next_global = 0;
+                // A teleport onto the goal bounds the cost from pop zero.
+                for &(dst, w) in globals {
+                    if gt.is_goal(dst) {
+                        incumbent = incumbent.min(jit.w(start_id, dst, w));
+                    }
+                }
+            }
         }
 
         let max_pops = params.max_pops.unwrap_or(u32::MAX);
@@ -1292,12 +1343,21 @@ impl<'a> EngineView<'a> {
         let mut pending: Option<Key> = None;
         let diag_w = walk_diagonal_ms();
 
-        while let Some(key) = ctx.open.pop() {
+        loop {
+            while let Some(&(dst, w)) = globals.get(next_global) {
+                // Reversed in the key's high half: larger = lower f.
+                if ctx.open.peek().is_some_and(|k| Key::new_bucketed(w, 0.0, 0, bucket).k >> 32 < k.k >> 32) {
+                    break;
+                }
+                seed_global(ctx, rank_from, dst, w);
+                next_global += 1;
+            }
+            let Some(key) = ctx.open.pop() else { break };
             let (gcur, id) = (key.g(), key.id());
             let u = id as usize;
             // Overlap the NEXT iteration's stale-check load with this expansion.
             if let Some(k) = ctx.open.peek() {
-                prefetch_node(&ctx.hot, k.id());
+                ctx.prefetch(k.id());
             }
             // Lazy-deletion: skip heap entries that were superseded by a better g.
             if gcur > ctx.get_g(u) { continue; }
@@ -1336,17 +1396,10 @@ impl<'a> EngineView<'a> {
             // with the parent link (see [`ColdState::link`]).
             let relax = |v_id: u32, ng: f32, dir: u8, ctx: &mut SearchContext, incumbent: &mut f32| {
                 let v = v_id as usize;
-                let gen = ctx.generation;
-                let hot = &mut ctx.hot[v];
-                let cur_g = if hot.gen == gen { hot.g } else { f32::INFINITY };
-                if ng < cur_g {
-                    let fresh = hot.gen != gen;
-                    hot.gen = gen;
-                    hot.g = ng;
-                    let cold = &mut ctx.cold[v];
-                    if fresh {
-                        cold.h = f32::NAN;
-                    }
+                if ng < ctx.get_g(v) {
+                    let i = ctx.claim(v);
+                    ctx.g[i] = ng;
+                    let cold = &mut ctx.cold[i];
                     cold.link = link(id, dir);
                     // f = ng + h >= ng > incumbent (h >= 0): the push below would be
                     // pruned whatever h is, so skip the landmark row gather. h stays
@@ -1384,13 +1437,17 @@ impl<'a> EngineView<'a> {
                 let mut bits = cg.jps_succ(u, ctx.link_code(u));
                 let tables = !cg.jump_dist.is_empty();
                 let u_xy = unpack_coord(coords[u]);
+                // Collect the jump points first and request their records together: they
+                // are scattered, and scoring them one by one would wait for each in turn.
+                let mut found = [(0u32, 0.0f32, 0u8); 8];
+                let mut k_found = 0usize;
                 while bits != 0 {
                     let d = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    let jumped = match (gt.single(), tables) {
-                        (Some(_), true) => cg.jump_from(u, u_xy, d, goal, goal_xy, coords),
+                    let jumped = match (if boxed { None } else { gt.single() }, tables) {
+                        (Some(_), true) => cg.jump_from(u, u_xy, d, goal, goal_xy),
                         (Some(_), false) => cg.jump_walk(u, d, goal, offsets, dst),
-                        (None, true) => cg.jump_from_boxes(u, u_xy, d, &goal_boxes, coords),
+                        (None, true) => cg.jump_from_boxes(u, u_xy, d, &goal_boxes),
                         (None, false) => cg.jump_walk_until(u, d, &|v: usize| gt.is_goal(v as u32), offsets, dst),
                     };
                     if let Some((j, k)) = jumped {
@@ -1399,8 +1456,14 @@ impl<'a> EngineView<'a> {
                         for _ in 0..k {
                             ng += w;
                         }
-                        relax(j as u32, ng, (d + 1) as u8, ctx, &mut incumbent);
+                        ctx.prefetch(j as u32);
+                        self.lm.prefetch_row(j as u32);
+                        found[k_found] = (j as u32, ng, (d + 1) as u8);
+                        k_found += 1;
                     }
+                }
+                for &(j, ng, dir) in &found[..k_found] {
+                    relax(j, ng, dir, ctx, &mut incumbent);
                 }
             } else if let Some((cg, _coords, offsets, dst)) = canon {
                 // Canonical strict-domination pruning: relax only the successor bits
@@ -1419,7 +1482,7 @@ impl<'a> EngineView<'a> {
                     bits &= bits - 1;
                     let slot = s0 + (mask & ((1u8 << d) - 1)).count_ones() as usize;
                     let v_id = dst[slot];
-                    prefetch_node(&ctx.hot, v_id);
+                    ctx.prefetch(v_id);
                     if prefetch_rows { self.lm.prefetch_row(v_id); }
                     tv[k] = v_id;
                     td[k] = d as u8;
@@ -1435,7 +1498,7 @@ impl<'a> EngineView<'a> {
                 // improving branch is data-dependent, so hardware alone cannot keep 8
                 // misses in flight across mispredicts.
                 for &d in self.walk.neighbor_ids(id) {
-                    prefetch_node(&ctx.hot, d);
+                    ctx.prefetch(d);
                 }
                 self.walk.for_each_neighbor(id, |v_id, w| relax(v_id, gcur + jit.w(id, v_id, w), 0, ctx, &mut incumbent));
             }
@@ -1453,6 +1516,12 @@ impl<'a> EngineView<'a> {
                 if v_id != id {
                     relax(v_id, gcur + jit.w(id, v_id, w), arr(id, v_id), ctx, &mut incumbent);
                 }
+            }
+        }
+        // A search stopped early reports the best path it knows of, teleports included.
+        if ended.is_some() {
+            for &(dst, w) in &globals[next_global..] {
+                seed_global(ctx, rank_from, dst, w);
             }
         }
         if let (Some(SearchStatus::BudgetExceeded), Some(pk)) = (ended, pending) {
@@ -1508,7 +1577,7 @@ impl<'a> EngineView<'a> {
             // Parent links are jump points; expand each straight run back into tiles
             // so the returned path is tile-adjacent exactly as plain expansion yields.
             let (cg, _coords, offsets, dst) = canon.unwrap();
-            let (p, g) = expand_jumps(&path, &path_g, &ctx.cold, cg, offsets, dst, diag_w);
+            let (p, g) = expand_jumps(&path, &path_g, ctx, cg, offsets, dst, diag_w);
             path = p;
             path_g = g;
         }
@@ -1891,9 +1960,9 @@ impl<'a> EngineView<'a> {
             let (gcur, id) = (key.g(), key.id());
             // Overlap the chosen side's NEXT stale-check load with this expansion.
             if forward {
-                if let Some(k) = ctx_f.open.peek() { prefetch_node(&ctx_f.hot, k.id()); }
+                if let Some(k) = ctx_f.open.peek() { ctx_f.prefetch(k.id()); }
             } else if let Some(k) = ctx_b.open.peek() {
-                prefetch_node(&ctx_b.hot, k.id());
+                ctx_b.prefetch(k.id());
             }
             let u = id as usize;
             // Lazy-deletion: an entry superseded by a better g is not an expansion, so it
@@ -1935,24 +2004,14 @@ impl<'a> EngineView<'a> {
                     let v = v_id as usize;
                     let w_j = jit.w(id, v_id, w);
                     let ng = gcur + w_j;
-                    let gen = ctx.generation;
-                    let hot = &mut ctx.hot[v];
-                    let cur_g = if hot.gen == gen { hot.g } else { f32::INFINITY };
-                    if ng < cur_g {
-                        let fresh = hot.gen != gen;
-                        hot.gen = gen;
-                        hot.g = ng;
-                        if fresh {
-                            ctx.blk[v >> 6] = gen;
-                        }
-                        let cold = &mut ctx.cold[v];
-                        if fresh {
-                            cold.h = f32::NAN;
-                        }
+                    if ng < ctx.get_g(v) {
+                        let i = ctx.claim(v);
+                        ctx.g[i] = ng;
+                        let cold = &mut ctx.cold[i];
                         cold.link = link(id, dir);
-                        // Meet probe, filtered by the other side's block stamps: an
-                        // unstamped block proves og = INF without the random hot read.
-                        if other.blk[v >> 6] == other.generation {
+                        // Meet probe, filtered by the other side's block table: a
+                        // block it never reached proves og = INF.
+                        if other.near_reached(v) {
                             let og = other.get_g(v);
                             if og.is_finite() && ng + og < *mu {
                                 *mu = ng + og;
@@ -1990,7 +2049,7 @@ impl<'a> EngineView<'a> {
                         bits &= bits - 1;
                         let slot = s0 + (mask & ((1u8 << d) - 1)).count_ones() as usize;
                         let v_id = dst[slot];
-                        prefetch_node(&ctx_f.hot, v_id);
+                        ctx_f.prefetch(v_id);
                         if prefetch_rows { self.lm.prefetch_row(v_id); }
                         tv[k] = v_id;
                         td[k] = d as u8;
@@ -2003,7 +2062,7 @@ impl<'a> EngineView<'a> {
                     }
                 } else {
                     for &d in self.walk.neighbor_ids(id) {
-                        prefetch_node(&ctx_f.hot, d);
+                        ctx_f.prefetch(d);
                     }
                     self.walk.for_each_neighbor(id, |v_id, w| {
                         relax(v_id, w, 0, ctx_f, ctx_b, &mut mu, &mut meet)
@@ -2034,22 +2093,12 @@ impl<'a> EngineView<'a> {
                     // search's pricing of the same physical edge.
                     let w_j = jit.w(y_id, id, w);
                     let ng = gcur + w_j;
-                    let gen = ctx.generation;
-                    let hot = &mut ctx.hot[y];
-                    let cur_g = if hot.gen == gen { hot.g } else { f32::INFINITY };
-                    if ng < cur_g {
-                        let fresh = hot.gen != gen;
-                        hot.gen = gen;
-                        hot.g = ng;
-                        if fresh {
-                            ctx.blk[y >> 6] = gen;
-                        }
-                        let cold = &mut ctx.cold[y];
-                        if fresh {
-                            cold.h = f32::NAN;
-                        }
+                    if ng < ctx.get_g(y) {
+                        let i = ctx.claim(y);
+                        ctx.g[i] = ng;
+                        let cold = &mut ctx.cold[i];
                         cold.link = link(id, dir);
-                        if other.blk[y >> 6] == other.generation {
+                        if other.near_reached(y) {
                             let og = other.get_g(y);
                             if og.is_finite() && ng + og < *mu {
                                 *mu = ng + og;
@@ -2091,7 +2140,7 @@ impl<'a> EngineView<'a> {
                         bits &= bits - 1;
                         let slot = s0 + (mask & ((1u8 << d) - 1)).count_ones() as usize;
                         let y_id = dst[slot];
-                        prefetch_node(&ctx_b.hot, y_id);
+                        ctx_b.prefetch(y_id);
                         if prefetch_rows_b { self.lm.prefetch_row(y_id); }
                         tv[k] = y_id;
                         td[k] = d as u8;
@@ -2104,7 +2153,7 @@ impl<'a> EngineView<'a> {
                     }
                 } else {
                     for &d in self.walk.neighbor_ids(id) {
-                        prefetch_node(&ctx_b.hot, d);
+                        ctx_b.prefetch(d);
                     }
                     self.walk.for_each_neighbor(id, |y_id, w| {
                         relax(y_id, w, 0, ctx_b, ctx_f, &mut mu, &mut meet)

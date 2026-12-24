@@ -3,7 +3,6 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use tokio::net::TcpListener;
-use navpath_core::Snapshot;
 use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
@@ -105,7 +104,7 @@ async fn serve(search_permits: Arc<navpath_service::SearchPermits>) -> Result<()
     let port: u16 = env_var("NAVPATH_PORT", "8080").parse().unwrap_or(8080);
     let snapshot_path = PathBuf::from(env_var("SNAPSHOT_PATH", "./graph.snapshot"));
 
-    let init = match Snapshot::open(&snapshot_path) {
+    let init = match navpath_service::open_snapshot(&snapshot_path) {
         Ok(s) => {
             let path = snapshot_path.clone();
             // Hash of the MAPPED file (re-reading the path could see a newer file).
@@ -141,16 +140,12 @@ async fn serve(search_permits: Arc<navpath_service::SearchPermits>) -> Result<()
             let cur = state.current.load();
             if let Some(snap) = cur.snapshot.as_ref() {
                 cur.set_warm_state(navpath_service::warm_snapshot(snap));
-                // `NAVPATH_CTX_PREWARM` counts search CONTEXTS (~19 MB each at 1.1M
-                // nodes; a bidirectional search uses two, anything else one). Default:
-                // two per search permit (three with the engine race on: a race runs a
-                // one-context and a two-context search), capped at 16 — the same memory
-                // as the old default of 8 context pairs. Contexts beyond the concurrent-
-                // miss count are idle memory the kernel reclaims first under pressure,
-                // and measured on a swapping host the 64-pair (2.3 GB) warm-up produced
-                // 50-170 ms first-request stalls that 8 pairs (0.3 GB) did not. Raise
-                // it on a dedicated box (0 disables); `/stats` `ctx_pool.fresh_allocations`
-                // counts the contexts requests had to allocate themselves.
+                // `NAVPATH_CTX_PREWARM` counts search CONTEXTS (~0.1 MB each until used; a
+                // bidirectional search uses two, anything else one). Default: two per
+                // search permit (three with the engine race on: a race runs a one-context
+                // and a two-context search), capped at 16; 0 disables. `/stats`
+                // `ctx_pool.fresh_allocations` counts the contexts requests had to
+                // allocate themselves.
                 let nodes = snap.counts().nodes as usize;
                 let permits = state.search_permits.total();
                 let per_search = if navpath_service::routes::race_enabled() { 3 } else { 2 };

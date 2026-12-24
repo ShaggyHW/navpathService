@@ -17,6 +17,9 @@ use tower::ServiceExt;
 /// (3202,3200); a distant cell at (3300,3200); and a global teleport (cost 10000) landing
 /// at (3200,3210). Cardinal walk edges only (300 ms per step).
 fn make_snapshot() -> tempfile::TempPath {
+    // Stop every in-place search after 3 pops, so these tests also cover handing a started
+    // search to a worker thread (`/route_batch` never splits one: see the comparison there).
+    std::env::set_var("NAVPATH_INLINE_POPS", "3");
     let tmp = NamedTempFile::new().unwrap();
     let path = tmp.path().to_path_buf();
     let mut tiles: Vec<(i32, i32)> = Vec::new();
@@ -91,12 +94,16 @@ fn make_snapshot() -> tempfile::TempPath {
 }
 
 fn app_for(path: &std::path::Path, with_comp_graph: bool) -> axum::Router {
+    build_router(state_for(path, with_comp_graph))
+}
+
+fn state_for(path: &std::path::Path, with_comp_graph: bool) -> AppState {
     let opened = navpath_core::Snapshot::open(path).unwrap();
     let (neighbors, neighbors_rev, globals, macro_lookup) = navpath_service::engine_adapter::build_neighbor_provider(&opened);
     let comp_graph = with_comp_graph.then(|| {
         Arc::new(navpath_service::engine_adapter::build_component_graph(&opened, &globals, &[], &macro_lookup))
     });
-    let state = AppState {
+    AppState {
         current: Arc::new(ArcSwap::from_pointee(SnapshotState {
             path: path.to_path_buf(),
             snapshot: Some(Arc::new(opened)),
@@ -120,8 +127,7 @@ fn app_for(path: &std::path::Path, with_comp_graph: bool) -> axum::Router {
         metrics: Arc::new(navpath_service::Metrics::default()),
         ctx_pool: navpath_service::ContextPool::new(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-    };
-    build_router(state)
+    }
 }
 
 async fn post(app: &axum::Router, uri: &str, body: Value) -> (StatusCode, Value, String) {
@@ -398,4 +404,187 @@ async fn cost_is_the_actions_sum_on_both_endpoints() {
             }
         }
     }
+}
+
+/// `/route_batch` answers each leg as `/route` does, in order, whatever the thread count.
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_matches_single_routes() {
+    let snap = make_snapshot();
+    let tiles: Vec<(i32, i32)> = (3200..=3226).step_by(5).flat_map(|y| [(3200, y), (3202, y)]).chain([(3205, 3200), (3300, 3200), (9, 9)]).collect();
+    let mut legs = Vec::new();
+    for &a in &tiles {
+        for &b in &tiles {
+            if b != (9, 9) {
+                legs.push((a, b)); // (9, 9) is off the map: a virtual start
+            }
+        }
+    }
+    let raw: Vec<Value> = legs.iter().map(|&(a, b)| json!([a.0, a.1, 0, b.0, b.1, 0])).collect();
+    let options = json!({"return_geometry": true, "only_actions": false});
+    let surge = json!({"enabled": true, "charges": 2, "cooldown_ms": 10200});
+    for comp_graph in [false, true] {
+        let state = state_for(&snap, comp_graph);
+        let metrics = state.metrics.clone();
+        let app = build_router(state);
+        for threads in [Value::Null, json!(1), json!(5), json!(1000)] {
+            let mut body = json!({"legs": raw, "options": options, "surge": surge});
+            if !threads.is_null() {
+                body["threads"] = threads;
+            }
+            let (st, v, text) = post(&app, "/route_batch", body).await;
+            assert_eq!(st, StatusCode::OK, "{text}");
+            let out = v["legs"].as_array().unwrap();
+            assert_eq!(out.len(), legs.len());
+            let mut found = 0;
+            for (&(a, b), leg) in legs.iter().zip(out) {
+                let (st, one, _) = post(&app, "/route", json!({"start": tile(a.0, a.1), "goal": tile(b.0, b.1), "options": options, "surge": surge})).await;
+                assert_eq!(st, StatusCode::OK);
+                assert_eq!(leg["found"], one["found"], "{a:?} -> {b:?}");
+                for k in ["length_tiles", "path", "actions", "geometry"] {
+                    assert_eq!(leg[k], one[k], "{k} of {a:?} -> {b:?}");
+                }
+                if leg["found"] == json!(true) {
+                    assert_eq!(leg["cost"], one["cost"]);
+                    found += 1;
+                }
+            }
+            assert!(found > legs.len() / 2, "{found} of {}", legs.len());
+        }
+        // Some of the single routes finished in place, the others were split.
+        let inline = metrics.inline_searches.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        assert!(inline > 0 && inline < 4 * legs.len(), "{inline}");
+    }
+}
+
+#[tokio::test]
+async fn batch_limits_and_errors() {
+    let snap = make_snapshot();
+    let state = state_for(&snap, true);
+    let (permits, metrics) = (state.search_permits.clone(), state.metrics.clone());
+    let app = build_router(state);
+    // An unknown goal fails its own leg only.
+    let (st, v, _) = post(&app, "/route_batch", json!({"legs": [[3200, 3200, 0, 1, 1, 0], [3200, 3200, 0, 3200, 3201, 0]]})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["legs"][0], json!({"found": false, "cost": null, "length_tiles": 0, "error": "goal tile not found in snapshot"}));
+    assert_eq!((&v["legs"][1]["found"], &v["legs"][1]["cost"]), (&json!(true), &json!(300.0)));
+    let (st, v, _) = post(&app, "/route_batch", json!({"legs": []})).await;
+    assert_eq!((st, &v["legs"]), (StatusCode::OK, &json!([])));
+    let many = vec![[3200, 3200, 0, 3200, 3201, 0]; navpath_service::routes::MAX_BATCH_LEGS + 1];
+    assert_eq!(post(&app, "/route_batch", json!({"legs": many})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(post(&app, "/route_batch", json!({"legs": [[1, 2, 3]]})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(post(&app, "/route_batch", json!({"legs": [], "profile": {"requirements": 3}})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Every permit is returned; with none free the batch is refused, with one it still runs.
+    assert_eq!(permits.available(), permits.total());
+    let mut held: Vec<_> = std::iter::from_fn(|| permits.try_acquire()).collect();
+    let body = json!({"legs": vec![[3200, 3200, 0, 3202, 3200, 0]; 64], "threads": 8});
+    assert_eq!(post(&app, "/route_batch", body.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    held.pop();
+    let (st, v, _) = post(&app, "/route_batch", body).await;
+    assert_eq!((st, v["legs"].as_array().unwrap().len()), (StatusCode::OK, 64));
+    assert_eq!(permits.available(), 1);
+    assert_eq!(metrics.batch_errors.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+/// A profile is resolved from its bytes once, and a different profile is never confused
+/// with it; malformed ones keep the status they had when the body was parsed whole.
+#[tokio::test]
+async fn profiles_are_reused_only_when_identical() {
+    let snap = make_snapshot();
+    let state = state_for(&snap, true);
+    let cache = state.current.load().profile_cache.clone();
+    let app = build_router(state);
+    let count = || cache.resolved.lock().unwrap().len();
+    let go = |profile: Value| json!({"start": tile(3200, 3200), "goal": tile(3202, 3200), "profile": profile});
+    let a = json!({"requirements": [{"key": "coins", "value": 5}]});
+    for _ in 0..3 {
+        assert_eq!(post(&app, "/route", go(a.clone())).await.0, StatusCode::OK);
+    }
+    assert_eq!(count(), 1);
+    assert_eq!(post(&app, "/route_area", json!({"start": tile(3200, 3200), "goal_area": area(3202, 3200, 3202, 3201), "profile": a})).await.0, StatusCode::OK);
+    assert_eq!(count(), 1);
+    for i in 0..40 {
+        assert_eq!(post(&app, "/route", go(json!({"requirements": [{"key": "coins", "value": 100 + i}]}))).await.0, StatusCode::OK);
+    }
+    assert_eq!(count(), 16);
+    for bad in [json!(3), json!({"requirements": [{"key": 1}]}), Value::Null] {
+        assert_eq!(post(&app, "/route", go(bad)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
+
+/// `profile_id` stands for the profile it was given for, on every endpoint, and an id the
+/// service does not hold is refused instead of routing with some other profile.
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_ids_stand_for_their_profile() {
+    let snap = make_snapshot();
+    let app = app_for(&snap, true);
+    let profiles = [json!({}), json!({"requirements": [{"key": "coins", "value": 5}]}), json!({"requirements": [{"key": "coins", "value": 5000}]})];
+    let mut ids = Vec::new();
+    for p in &profiles {
+        let (st, v, text) = post(&app, "/profile", p.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{text}");
+        ids.push(v["profile_id"].clone());
+        assert_eq!(post(&app, "/profile", p.clone()).await.1["profile_id"], v["profile_id"]);
+    }
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+    let bodies = [
+        ("/route", json!({"start": tile(3200, 3200), "goal": tile(3202, 3226), "options": {"return_geometry": true}})),
+        ("/route_area", json!({"start": tile(3200, 3200), "goal_area": area(3201, 3225, 3202, 3226), "options": {"return_geometry": true}})),
+        ("/route_batch", json!({"legs": [[3200, 3200, 0, 3202, 3226, 0]], "options": {"return_geometry": true}})),
+    ];
+    let clean = |mut v: Value| {
+        for k in ["duration_us", "duration_ms"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        v
+    };
+    for (path, body) in &bodies {
+        for (p, id) in profiles.iter().zip(&ids) {
+            let with = |k: &str, v: &Value| {
+                let mut b = body.clone();
+                b[k] = v.clone();
+                b
+            };
+            let (st, full, _) = post(&app, path, with("profile", p)).await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, short, _) = post(&app, path, with("profile_id", id)).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(clean(full), clean(short), "{path} {p}");
+        }
+        let mut b = body.clone();
+        b["profile_id"] = json!("0123456789abcdef0123456789abcdef");
+        assert_eq!(post(&app, path, b).await.0, StatusCode::CONFLICT, "{path}");
+    }
+    assert_eq!(post(&app, "/profile", json!({"requirements": 3})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // Sixteen other profiles later the first id is forgotten; registering brings it back.
+    for i in 0..16 {
+        post(&app, "/profile", json!({"requirements": [{"key": "coins", "value": 100 + i}]})).await;
+    }
+    let by_id = json!({"start": tile(3200, 3200), "goal": tile(3202, 3200), "profile_id": ids[1]});
+    assert_eq!(post(&app, "/route", by_id.clone()).await.0, StatusCode::CONFLICT);
+    assert_eq!(post(&app, "/profile", profiles[1].clone()).await.1["profile_id"], ids[1]);
+    assert_eq!(post(&app, "/route", by_id).await.0, StatusCode::OK);
+}
+
+/// A client that goes away stops its batch: the remaining legs are not searched and every
+/// permit comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_batch_stops_and_returns_its_permits() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+    let snap = make_snapshot();
+    let state = state_for(&snap, true);
+    let (permits, metrics) = (state.search_permits.clone(), state.metrics.clone());
+    let app = build_router(state);
+    let legs = navpath_service::routes::MAX_BATCH_LEGS;
+    let body = json!({"legs": vec![[3200, 3200, 0, 3202, 3226, 0]; legs], "threads": 1});
+    let dropped = tokio::time::timeout(Duration::from_millis(1), post(&app, "/route_batch", body)).await.is_err();
+    for _ in 0..500 {
+        if permits.available() == permits.total() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(permits.available(), permits.total());
+    let found = metrics.batch_found.load(Relaxed) as usize;
+    assert!(dropped && found < legs, "dropped {dropped}, {found} of {legs} legs searched");
 }

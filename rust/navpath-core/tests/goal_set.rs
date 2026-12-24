@@ -13,7 +13,7 @@
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use navpath_core::engine::canonical::CanonicalGrid;
+use navpath_core::engine::canonical::{CanonicalGrid, TileBox};
 use navpath_core::engine::heuristics::quantize_alt_ms;
 use navpath_core::engine::neighbors::WalkGraph;
 use navpath_core::engine::search::{edge_jitter, BidirParams, SearchContext};
@@ -31,6 +31,8 @@ struct Fixture {
     mdst: Vec<u32>,
     mw: Vec<f32>,
     globals: Vec<(u32, f32)>,
+    /// Area-bound hops (origin gates): never in the ALT table.
+    anchored: Vec<(u32, u32, f32)>,
     tab: Vec<u16>,
     landmarks: usize,
     canonical: Arc<CanonicalGrid>,
@@ -118,6 +120,7 @@ impl Fixture {
             mdst,
             mw,
             globals,
+            anchored: Vec::new(),
             tab: Vec::new(),
             landmarks: 0,
             canonical: Arc::new(canonical),
@@ -148,6 +151,12 @@ impl Fixture {
             let (s, d) = if reverse { (self.mdst[i], self.msrc[i]) } else { (self.msrc[i], self.mdst[i]) };
             if s == u {
                 f(d, self.mw[i]);
+            }
+        }
+        for &(s, d, w) in &self.anchored {
+            let (s, d) = if reverse { (d, s) } else { (s, d) };
+            if s == u {
+                f(d, w);
             }
         }
     }
@@ -439,4 +448,144 @@ fn single_node_set_matches_the_single_goal_search() {
             }
         }
     }
+}
+
+/// Hops bound to areas (origin gates) with jump points on: the jumps must stop at every
+/// tile such a hop can leave from. Checked against brute force and the tile-by-tile
+/// engine, for single goals and goal sets, one or two areas, overlapping or not.
+#[test]
+fn area_bound_hops_are_exact_with_jump_points() {
+    let mut fx = Fixture::build();
+    let n = fx.n() as u64;
+    let mut rng = Lcg(0x6A7E_D001);
+    let (mut used, mut jps_pops, mut plain_pops) = (0, 0u64, 0u64);
+    for round in 0..1500 {
+        fx.anchored.clear();
+        let mut boxes = Vec::new();
+        for _ in 0..1 + round % 2 {
+            let (x, y, p) = (rng.next(26) as i32, rng.next(26) as i32, (rng.next(5) == 0) as i32);
+            let (x1, y1) = (x + rng.next(5) as i32, y + rng.next(5) as i32);
+            let (to, w) = (rng.next(n) as u32, [0.0, 600.0, 1800.0, 2900.0][rng.next(4) as usize]);
+            boxes.push(TileBox { plane: p, x0: x, y0: y, x1, y1 });
+            for s in rect_set(&fx, x, y, x1, y1, p) {
+                if s != to {
+                    fx.anchored.push((s, to, w));
+                }
+            }
+        }
+        if fx.anchored.is_empty() {
+            continue;
+        }
+        fx.anchored.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)));
+        fx.anchored.dedup_by(|b, a| (a.0, a.1) == (b.0, b.1));
+        let mut sources: Vec<u32> = fx.anchored.iter().map(|e| e.0).collect();
+        sources.dedup();
+        let offsets: Vec<u32> = (0..=sources.len())
+            .map(|i| sources.get(i).map_or(fx.anchored.len(), |s| fx.anchored.partition_point(|e| e.0 < *s)) as u32)
+            .collect();
+        let dests: Vec<(u32, f32)> = fx.anchored.iter().map(|e| (e.1, e.2)).collect();
+        let (start, goal) = (rng.next(n) as u32, rng.next(n) as u32);
+        let goals = if round % 3 == 0 { GoalSet::new(vec![goal, rng.next(n) as u32, rng.next(n) as u32]) } else { GoalSet::new(vec![goal]) };
+        for origin in [Some(start), None] {
+            let seeds: &[(u32, f32)] = if origin.is_some() { &[] } else { &fx.globals };
+            let dist = fx.dijkstra(&origin.map_or(fx.globals.clone(), |s| vec![(s, 0.0)]), None, false, origin.is_some());
+            let want = goals.nodes().iter().map(|&g| dist[g as usize]).fold(f32::INFINITY, f32::min);
+            for (canonical, jps) in [(false, false), (true, false), (true, true)] {
+                let mut v = fx.view(canonical, jps);
+                v.extra.anchored_sources = sources.as_slice().into();
+                v.extra.anchored_offsets = offsets.as_slice().into();
+                v.extra.anchored_dests = dests.as_slice().into();
+                v.extra.anchored_boxes = boxes.as_slice().into();
+                assert!(!jps || v.jps_usable(&fx.canonical));
+                let p = params(origin.unwrap_or(goal), goal, None, None);
+                let mut ctx = SearchContext::new(fx.n());
+                let r = if goals.nodes().len() == 1 && origin.is_some() {
+                    v.astar(p, &mut ctx)
+                } else {
+                    v.astar_set(origin, seeds, &goals, p, &mut ctx, false)
+                };
+                let label = format!("round {round} origin {origin:?} canonical {canonical} jps {jps}");
+                assert_eq!(r.found, want.is_finite(), "{label}");
+                if !r.found {
+                    continue;
+                }
+                assert!((r.cost - want).abs() < 0.01, "{label}: {} != {want}", r.cost);
+                let g0 = if origin.is_some() { 0.0 } else { fx.globals.iter().filter(|g| g.0 == r.path[0]).map(|g| g.1).fold(f32::INFINITY, f32::min) };
+                let priced = fx.path_cost(&r.path, g0, None, origin.is_some()).expect("valid path");
+                assert!((priced - r.cost).abs() < 0.01, "{label}: path prices at {priced}");
+                if jps {
+                    used += r.path.windows(2).any(|w| fx.anchored.iter().any(|e| (e.0, e.1) == (w[0], w[1]))) as u32;
+                    jps_pops += r.pops as u64;
+                } else if canonical {
+                    plain_pops += r.pops as u64;
+                }
+            }
+        }
+    }
+    assert!(used > 100, "only {used} routes took an area-bound hop");
+    assert!(jps_pops < plain_pops, "{jps_pops} vs {plain_pops}");
+    println!("used {used}, pops {jps_pops} with jump points vs {plain_pops}");
+}
+
+/// Taking globals up in cost order as the frontier reaches them (`global_by_cost`) is the
+/// same search as relaxing them all first: same pops, path and costs, also with exact
+/// ties, teleports onto a goal, and a search stopped on its budget and resumed.
+#[test]
+fn globals_by_cost_match_globals_up_front() {
+    let mut fx = Fixture::build();
+    let n = fx.n() as u64;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |m: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % m
+    };
+    let same = |a: &SearchResult, b: &SearchResult, what: &str| {
+        assert_eq!((a.found, a.status, a.cost.to_bits(), a.pops, &a.path), (b.found, b.status, b.cost.to_bits(), b.pops, &b.path), "{what}");
+        assert!(a.path_g.iter().map(|g| g.to_bits()).eq(b.path_g.iter().map(|g| g.to_bits())), "{what}");
+    };
+    let (mut used, mut late, mut stopped) = (0, 0, 0);
+    for round in 0..1500 {
+        let (s, g) = (next(n) as u32, next(n) as u32);
+        // Whole walking steps, so teleports tie exactly with walks; some land on the goal.
+        fx.globals = (0..1 + next(12)).map(|_| (if next(5) == 0 { g } else { next(n) as u32 }, 300.0 * (1 + next(25)) as f32)).collect();
+        fx.globals.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut by_cost = fx.globals.clone();
+        by_cost.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let goals = GoalSet::new((0..1 + next(6)).map(|_| next(n) as u32).chain([g]).collect::<Vec<_>>());
+        for (canonical, jps) in [(false, false), (true, false), (true, true)] {
+            for seed in [None, Some(round + 1)] {
+                let up_front = fx.view(canonical, jps);
+                let mut lazy = fx.view(canonical, jps);
+                lazy.extra.global_by_cost = std::borrow::Cow::Borrowed(&by_cost);
+                let (mut ca, mut cb) = (SearchContext::new(fx.n()), SearchContext::new(fx.n()));
+                let what = format!("round {round} {s}->{g} canonical {canonical} jps {jps} seed {seed:?}");
+                for set in [false, true] {
+                    let run = |v: &EngineView, max: Option<u32>, ctx: &mut SearchContext, resume: bool| {
+                        let p = params(s, g, seed, max);
+                        match (set, resume) {
+                            (true, _) => v.astar_set(Some(s), &[], &goals, p, ctx, resume),
+                            (false, true) => v.astar_resume(p, ctx),
+                            (false, false) => v.astar(p, ctx),
+                        }
+                    };
+                    let whole = run(&up_front, None, &mut ca, false);
+                    same(&whole, &run(&lazy, None, &mut cb, false), &what);
+                    if whole.path.get(1).is_some_and(|d| whole.path[0] == s && fx.globals.iter().any(|x| x.0 == *d)) {
+                        used += 1;
+                    }
+                    late += (whole.cost < by_cost.last().unwrap().1) as u32;
+                    let cut = 1 + next(20) as u32;
+                    let first = run(&lazy, Some(cut), &mut cb, false);
+                    same(&run(&up_front, Some(cut), &mut ca, false), &first, &format!("{what} cut {cut}"));
+                    if first.status == SearchStatus::BudgetExceeded {
+                        stopped += 1;
+                        same(&whole, &run(&lazy, None, &mut cb, true), &format!("{what} resumed after {cut}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(used > 1000 && late > 1000 && stopped > 1000, "{used} {late} {stopped}");
 }

@@ -36,6 +36,7 @@
 //! pruning comparison then only UNDERSTATES the through-cost, which keeps pruned
 //! alternatives no-worse and the decision sound.
 
+use super::tile_index::TileIndex;
 use crate::snapshot::{raster_key, unpack_coord, walk_diagonal_ms};
 
 /// Direction bits, identical to the builder's mask encoding (graph.rs):
@@ -82,14 +83,38 @@ fn rank(d: usize) -> usize {
     if d >= 4 { d - 4 } else { d + 4 }
 }
 
-/// Node id of a packed coordinate (ids ascend with the packed key).
-#[inline]
-fn find_node(coords: &[u32], x: i32, y: i32, plane: i32) -> Option<usize> {
-    if !(0..32768).contains(&x) || !(0..32768).contains(&y) {
-        return None;
-    }
-    coords.binary_search(&crate::snapshot::pack_coord(x, y, plane)).ok()
+/// One successor row (`[incoming direction] -> direction bits`) per node. Few distinct rows
+/// exist (they depend on the walls around a tile), so nodes hold an index into them.
+pub struct SuccRows {
+    of: Vec<u16>,
+    rows: Vec<[u8; 8]>,
 }
+
+impl SuccRows {
+    fn new(table: &[u8]) -> Result<Self, String> {
+        let mut seen = std::collections::HashMap::new();
+        let mut rows: Vec<[u8; 8]> = Vec::new();
+        let mut of = Vec::with_capacity(table.len() / 8);
+        for row in table.chunks_exact(8) {
+            let row: [u8; 8] = row.try_into().expect("8 bytes");
+            let id = *seen.entry(row).or_insert_with(|| {
+                rows.push(row);
+                rows.len() - 1
+            });
+            of.push(u16::try_from(id).map_err(|_| "more than 65536 distinct successor rows".to_string())?);
+        }
+        Ok(SuccRows { of, rows })
+    }
+
+    #[inline(always)]
+    pub fn get(&self, node: usize, incoming: usize) -> u8 {
+        self.rows[self.of[node] as usize][incoming]
+    }
+}
+
+/// A stored run of [`RUN_ON`] steps continues at the node [`RUN_HOP`] steps along.
+const RUN_ON: i8 = i8::MAX;
+const RUN_HOP: i32 = 126;
 
 /// Inclusive tile rectangle on one plane: a bounding box of route-to-area goal tiles
 /// (see [`CanonicalGrid::jump_from_boxes`]).
@@ -164,23 +189,24 @@ pub struct CanonicalGrid {
     /// `succ[node * 8 + incoming_dir]`: direction bits worth relaxing when the node
     /// was reached from the adjacent tile in `incoming_dir`. Entry arrivals (no
     /// parent, non-adjacent parent) use `masks[node]` instead.
-    pub succ: Vec<u8>,
+    pub succ: SuccRows,
     /// Stage 3 (jump-point expansion): the same table with EQUAL-cost alternatives
     /// pruned by a fixed preference (diagonal-first, then lower direction index), so
     /// every grid node has exactly one canonical optimal route pattern and straight
     /// runs can be jumped. Row `u*8 + din` as for `succ`. See [`CanonicalGrid::jump`].
-    pub succ_jps: Vec<u8>,
+    pub succ_jps: Option<SuccRows>,
     /// Nodes a jump must stop at because they carry non-grid edges (macro sources,
     /// fairy rings): they are only relaxed when expanded, so passing over them would
     /// lose their edges. A superset is always safe. Bitmap, 1 bit per node.
     pub stop: Vec<u64>,
-    /// JPS+ tables (Harabor & Grastien 2014), row `u*8 + d`: `jump_dist` > 0 means a
-    /// goal-independent jump point lies `dist` steps along `d` (its id in `jump_to`);
-    /// < 0 means the run dead-ends after `|dist|` steps (last node in `jump_to`); 0 = no
-    /// edge. Built by [`CanonicalGrid::build_jump_tables`] AFTER every stop node is
-    /// known; empty tables make [`CanonicalGrid::jump`] fall back to walking.
-    pub jump_dist: Vec<i16>,
-    pub jump_to: Vec<u32>,
+    /// JPS+ table (Harabor & Grastien 2014), entry `u*8 + d`: `k` > 0 means a
+    /// goal-independent jump point lies `k` steps along `d`; < 0 means the run dead-ends
+    /// after `|k|` steps; 0 = no edge; [`RUN_ON`] = longer than a byte holds, see
+    /// [`CanonicalGrid::run`]. Built by [`CanonicalGrid::build_jump_tables`] AFTER every
+    /// stop node is known; when empty, [`CanonicalGrid::jump`] falls back to walking.
+    pub jump_dist: Vec<i8>,
+    /// Coordinate -> node, for the ends of runs. Built with `jump_dist`.
+    tiles: TileIndex,
 }
 
 impl CanonicalGrid {
@@ -303,7 +329,9 @@ impl CanonicalGrid {
             }
         }
 
-        Ok(CanonicalGrid { masks, succ, succ_jps, stop, jump_dist: Vec::new(), jump_to: Vec::new() })
+        let succ = SuccRows::new(&succ)?;
+        let succ_jps = if with_jps { Some(SuccRows::new(&succ_jps)?) } else { None };
+        Ok(CanonicalGrid { masks, succ, succ_jps, stop, jump_dist: Vec::new(), tiles: TileIndex::default() })
     }
 
     /// Precompute the JPS+ jump tables from `succ_jps` and the stop bitmap. Each
@@ -326,7 +354,7 @@ impl CanonicalGrid {
         // parallel, and the columns are interleaved into the `u*8 + d` layout at the end.
         let this = &*self;
         let order = &order;
-        let pass = |d: usize, card: &[(Vec<i16>, Vec<u32>)]| -> (Vec<i16>, Vec<u32>) {
+        let pass = |d: usize, card: &[Vec<i32>]| -> Vec<i32> {
             let descending = matches!(d, 2 | 3 | 4 | 7);
             let natural: u8 = if d < 4 {
                 1u8 << d
@@ -334,54 +362,47 @@ impl CanonicalGrid {
                 let (c1, c2) = DIAG_COMPONENTS[d - 4];
                 (1u8 << d) | (1u8 << c1) | (1u8 << c2)
             };
-            let mut jd = vec![0i16; n];
-            let mut jt = vec![0u32; n];
+            let mut jd = vec![0i32; n];
             for i in 0..n {
                 let u = order[if descending { n - 1 - i } else { i }] as usize;
                 let Some(v) = this.step(u, d, offsets, dst) else {
-                    jd[u] = 0;
-                    jt[u] = u as u32;
                     continue;
                 };
-                let sv = this.succ_jps[v * 8 + d];
+                let sv = this.jps_row(v, d);
                 let mut is_jp = this.is_stop(v) || (sv & !natural) != 0;
                 if !is_jp && d >= 4 {
                     let (c1, c2) = DIAG_COMPONENTS[d - 4];
-                    is_jp = (sv & (1 << c1) != 0 && card[c1].0[v] > 0) || (sv & (1 << c2) != 0 && card[c2].0[v] > 0);
+                    is_jp = (sv & (1 << c1) != 0 && card[c1][v] > 0) || (sv & (1 << c2) != 0 && card[c2][v] > 0);
                 }
-                let (dist, to) = if is_jp {
-                    (1i16, v as u32)
+                jd[u] = if is_jp {
+                    1
                 } else if sv & (1 << d) == 0 {
-                    (-1i16, v as u32)
+                    -1
                 } else {
                     let dv = jd[v];
                     debug_assert!(dv != 0, "continuable run must have a resolved successor");
-                    (if dv > 0 { dv.saturating_add(1) } else { dv.saturating_sub(1) }, jt[v])
+                    dv + dv.signum()
                 };
-                jd[u] = dist;
-                jt[u] = to;
             }
-            (jd, jt)
+            jd
         };
-        let cardinals: Vec<(Vec<i16>, Vec<u32>)> = std::thread::scope(|sc| {
+        let cardinals: Vec<Vec<i32>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..4).map(|d| sc.spawn(move || pass(d, &[]))).collect();
             hs.into_iter().map(|h| h.join().expect("jump-table pass panicked")).collect()
         });
-        let diagonals: Vec<(Vec<i16>, Vec<u32>)> = std::thread::scope(|sc| {
+        let diagonals: Vec<Vec<i32>> = std::thread::scope(|sc| {
             let card = &cardinals;
             let hs: Vec<_> = (4..8).map(|d| sc.spawn(move || pass(d, card))).collect();
             hs.into_iter().map(|h| h.join().expect("jump-table pass panicked")).collect()
         });
-        let mut jd = vec![0i16; n * 8];
-        let mut jt = vec![0u32; n * 8];
-        for (d, (cd, ct)) in cardinals.iter().chain(diagonals.iter()).enumerate() {
-            for u in 0..n {
-                jd[u * 8 + d] = cd[u];
-                jt[u * 8 + d] = ct[u];
+        let mut table = vec![0i8; n * 8];
+        for (d, column) in cardinals.iter().chain(diagonals.iter()).enumerate() {
+            for (u, &k) in column.iter().enumerate() {
+                table[u * 8 + d] = if k.abs() <= RUN_HOP { k as i8 } else { RUN_ON };
             }
         }
-        self.jump_dist = jd;
-        self.jump_to = jt;
+        self.jump_dist = table;
+        self.tiles = TileIndex::build(coords);
     }
 
     /// O(1) jump via the JPS+ tables (goal handled at query time: a goal lying on the
@@ -393,7 +414,7 @@ impl CanonicalGrid {
         if self.jump_dist.is_empty() {
             return self.jump_walk(u, d, goal, offsets, dst);
         }
-        self.jump_from(u, unpack_coord(coords[u]), d, goal, unpack_coord(coords[goal]), coords)
+        self.jump_from(u, unpack_coord(coords[u]), d, goal, unpack_coord(coords[goal]))
     }
 
     /// [`CanonicalGrid::jump`] with the expanded node's and the goal's coordinates
@@ -408,13 +429,12 @@ impl CanonicalGrid {
         d: usize,
         goal: usize,
         (gx, gy, gp): (i32, i32, i32),
-        coords: &[u32],
     ) -> Option<(usize, u32)> {
-        let k = self.jump_dist[u * 8 + d];
+        let k = self.run(u, (ux, uy, up), d);
         if k == 0 {
             return None;
         }
-        let n = k.unsigned_abs() as u32;
+        let n = k.unsigned_abs();
         if up == gp {
             let (dx, dy) = DELTAS[d];
             let (ex, ey) = (gx - ux, gy - uy);
@@ -436,8 +456,8 @@ impl CanonicalGrid {
                 if iy >= 1 && (iy as u32) <= n {
                     let rem = (ex - iy * dx) * dx;
                     if rem >= 1 {
-                        if let Some(ni) = find_node(coords, ux + iy * dx, uy + iy * dy, up) {
-                            if rem as u32 <= self.jump_dist[ni * 8 + c1].unsigned_abs() as u32 {
+                        if let Some(ni) = self.along((ux, uy, up), d, iy) {
+                            if rem <= self.run(ni, (ux + iy * dx, uy + iy * dy, up), c1).abs() {
                                 best = Some((iy as u32, ni));
                             }
                         }
@@ -446,8 +466,8 @@ impl CanonicalGrid {
                 if ix >= 1 && (ix as u32) <= n {
                     let rem = (ey - ix * dy) * dy;
                     if rem >= 1 && best.is_none_or(|(b, _)| (ix as u32) < b) {
-                        if let Some(ni) = find_node(coords, ux + ix * dx, uy + ix * dy, up) {
-                            if rem as u32 <= self.jump_dist[ni * 8 + c2].unsigned_abs() as u32 {
+                        if let Some(ni) = self.along((ux, uy, up), d, ix) {
+                            if rem <= self.run(ni, (ux + ix * dx, uy + ix * dy, up), c2).abs() {
                                 best = Some((ix as u32, ni));
                             }
                         }
@@ -458,7 +478,7 @@ impl CanonicalGrid {
                 }
             }
         }
-        if k > 0 { Some((self.jump_to[u * 8 + d] as usize, n)) } else { None }
+        if k > 0 { self.along((ux, uy, up), d, k).map(|to| (to, n)) } else { None }
     }
 
     /// Goal-SET jump (route to an area) via the JPS+ tables: the goal-independent table
@@ -476,13 +496,12 @@ impl CanonicalGrid {
         (ux, uy, up): (i32, i32, i32),
         d: usize,
         boxes: &[TileBox],
-        coords: &[u32],
     ) -> Option<(usize, u32)> {
-        let k = self.jump_dist[u * 8 + d];
+        let k = self.run(u, (ux, uy, up), d);
         if k == 0 {
             return None;
         }
-        let n = k.unsigned_abs() as u32;
+        let n = k.unsigned_abs();
         let (dx, dy) = DELTAS[d];
         let mut stop = u32::MAX;
         for b in boxes {
@@ -510,19 +529,54 @@ impl CanonicalGrid {
         }
         if stop <= n {
             // The first n steps of the run are walkable, so the tile exists.
-            let i = stop as i32;
-            if let Some(v) = find_node(coords, ux + i * dx, uy + i * dy, up) {
+            if let Some(v) = self.along((ux, uy, up), d, stop as i32) {
                 return Some((v, stop));
             }
             debug_assert!(false, "straight run tile missing from coords");
         }
-        if k > 0 { Some((self.jump_to[u * 8 + d] as usize, n)) } else { None }
+        if k > 0 { self.along((ux, uy, up), d, k).map(|to| (to, n)) } else { None }
+    }
+
+    /// The run from node `u` at `at` in direction `d` (see [`CanonicalGrid::jump_dist`]),
+    /// at its full length.
+    #[inline(always)]
+    fn run(&self, u: usize, at: (i32, i32, i32), d: usize) -> i32 {
+        let k = self.jump_dist[u * 8 + d];
+        if k == RUN_ON { self.long_run(at, d) } else { k as i32 }
+    }
+
+    #[cold]
+    fn long_run(&self, at: (i32, i32, i32), d: usize) -> i32 {
+        let mut gone = 0;
+        loop {
+            gone += RUN_HOP;
+            let u = self.along(at, d, gone).expect("a run's tiles exist");
+            let k = self.jump_dist[u * 8 + d];
+            if k != RUN_ON {
+                return if k > 0 { gone + k as i32 } else { k as i32 - gone };
+            }
+        }
+    }
+
+    /// The node `steps` along direction `d` from `(x, y, plane)`.
+    #[inline(always)]
+    fn along(&self, (x, y, plane): (i32, i32, i32), d: usize, steps: i32) -> Option<usize> {
+        let (x, y) = (x + DELTAS[d].0 * steps, y + DELTAS[d].1 * steps);
+        if !(0..32768).contains(&x) || !(0..32768).contains(&y) {
+            return None;
+        }
+        self.tiles.find(crate::snapshot::pack_coord(x, y, plane))
+    }
+
+    #[inline(always)]
+    fn jps_row(&self, node: usize, incoming: usize) -> u8 {
+        self.succ_jps.as_ref().expect("grid built with the jump-point table").get(node, incoming)
     }
 
     /// Whether the jump-point tie-pruned table was built (see [`CanonicalGrid::build_opts`]).
     #[inline]
     pub fn has_jps(&self) -> bool {
-        !self.succ_jps.is_empty()
+        self.succ_jps.is_some()
     }
 
     /// Mark extra nodes a jump must stop at (fairy ring nodes; any superset is safe).
@@ -548,7 +602,7 @@ impl CanonicalGrid {
         if dcode == 0 {
             self.masks[node]
         } else {
-            self.succ_jps[node * 8 + (dcode as usize - 1)]
+            self.jps_row(node, dcode as usize - 1)
         }
     }
 
@@ -595,7 +649,7 @@ impl CanonicalGrid {
                 if is_goal(next) || self.is_stop(next) {
                     return Some((next, k));
                 }
-                let s = self.succ_jps[next * 8 + d];
+                let s = self.jps_row(next, d);
                 if s & !natural != 0 {
                     return Some((next, k));
                 }
@@ -613,7 +667,7 @@ impl CanonicalGrid {
                 if is_goal(next) || self.is_stop(next) {
                     return Some((next, k));
                 }
-                let s = self.succ_jps[next * 8 + d];
+                let s = self.jps_row(next, d);
                 if s & !natural != 0 {
                     return Some((next, k));
                 }
@@ -640,7 +694,7 @@ impl CanonicalGrid {
         if dcode == 0 {
             self.masks[node]
         } else {
-            self.succ[node * 8 + (dcode as usize - 1)]
+            self.succ.get(node, dcode as usize - 1)
         }
     }
 
@@ -664,7 +718,7 @@ impl CanonicalGrid {
         }
         // dir_of over the fixed 8-entry table; adjacency was just verified.
         let d = dir_of(dx, dy).unwrap();
-        self.succ[u * 8 + d]
+        self.succ.get(u, d)
     }
 }
 
@@ -880,12 +934,12 @@ mod tests {
         // Reached moving RIGHT (din = 2, parent at (1,2)): strict-domination keeps
         // straight (RIGHT) and the two forward diagonals (TOPRIGHT, BOTTOMRIGHT);
         // everything else has a strictly cheaper detour from the parent.
-        let keep = g.succ[center * 8 + 2];
+        let keep = g.succ.get(center, 2);
         assert_eq!(keep, (1 << 2) | (1 << 7) | (1 << 6), "keep={keep:#010b}");
         // Reached moving TOPRIGHT (din = 7, parent at (1,1)): keeps the diagonal and
         // its two components plus the tie detour targets (ties never pruned):
         // RIGHT, TOP, TOPRIGHT survive; others are strictly dominated.
-        let keep = g.succ[center * 8 + 7];
+        let keep = g.succ.get(center, 7);
         assert_eq!(keep, (1 << 2) | (1 << 3) | (1 << 7), "keep={keep:#010b}");
     }
 
@@ -897,11 +951,11 @@ mod tests {
         let tiles = [(0, 0), (1, 0), (0, 1), (1, 1)];
         let (g, coords) = grid_from(&tiles, |a, b| a.0 == b.0 || a.1 == b.1);
         let c10 = coords.binary_search(&pack_coord(1, 0, 0)).unwrap();
-        let keep = g.succ[c10 * 8 + 2]; // reached via RIGHT from (0,0)
+        let keep = g.succ.get(c10, 2); // reached via RIGHT from (0,0)
         assert_ne!(keep & (1 << 3), 0, "TOP successor to (1,1) must survive; keep={keep:#010b}");
         // And symmetrically at (0,1) reached via TOP.
         let c01 = coords.binary_search(&pack_coord(0, 1, 0)).unwrap();
-        let keep = g.succ[c01 * 8 + 3];
+        let keep = g.succ.get(c01, 3);
         assert_ne!(keep & (1 << 2), 0, "RIGHT successor to (1,1) must survive; keep={keep:#010b}");
     }
 
@@ -912,7 +966,7 @@ mod tests {
         let tiles = [(0, 0), (1, 0), (0, 1), (1, 1)];
         let (g, coords) = grid_from(&tiles, |_, _| true);
         let c10 = coords.binary_search(&pack_coord(1, 0, 0)).unwrap();
-        let keep = g.succ[c10 * 8 + 2];
+        let keep = g.succ.get(c10, 2);
         assert_eq!(keep & (1 << 3), 0, "TOP successor is strictly dominated; keep={keep:#010b}");
     }
 
@@ -927,5 +981,29 @@ mod tests {
         // Adjacent parent -> pruned set (strictly smaller on an open grid).
         let pruned = g.succ_bits(center, corner, &coords);
         assert!(pruned.count_ones() < g.masks[center as usize].count_ones());
+    }
+
+    /// Runs longer than a table entry holds: walking and the table still agree.
+    #[test]
+    fn long_runs_match_walking() {
+        // A 1-wide corridor with a side pocket at x = 300, and one that dead-ends.
+        let mut tiles: Vec<(i32, i32)> = (0..700).map(|x| (x, 5)).collect();
+        tiles.extend([(300, 6), (300, 7)]);
+        tiles.extend((0..400).map(|i| (1000 + i, 10 + i)));
+        let (mut g, coords) = grid_from(&tiles, |_, _| true);
+        let (offsets, dst) = csr_of(&coords, |_, _| true);
+        g.build_jump_tables(&offsets, &dst, &coords);
+        let at = |x, y| coords.binary_search(&pack_coord(x, y, 0)).unwrap();
+        let mut long = 0;
+        for u in 0..coords.len() {
+            for goal in [at(699, 5), at(0, 5), at(300, 7), at(450, 5), at(1399, 409), at(1200, 210)] {
+                for d in 0..8 {
+                    let a = g.jump_walk(u, d, goal, &offsets, &dst);
+                    assert_eq!(a, g.jump(u, d, goal, &offsets, &dst, &coords), "u={u} d={d} goal={goal}");
+                    long += a.is_some_and(|(_, k)| k > 126) as u32;
+                }
+            }
+        }
+        assert!(long > 500, "{long}");
     }
 }

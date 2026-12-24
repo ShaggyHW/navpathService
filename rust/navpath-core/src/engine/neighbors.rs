@@ -18,9 +18,13 @@ pub struct MacroEdgeData {
 
 pub struct Adjacency {
     pub nodes: usize,
-    /// CSR row starts (u32: this graph holds ~1k macro edges, so 4 B per node instead
-    /// of 8 halves the ~9 MB offsets array each provider carries).
-    pub offsets: Vec<u32>,
+    /// One bit per node: does it have edges? Few do in the macro graph, so rows are kept
+    /// only for those (a start per node would take 5 MB for about 1k edges).
+    has: Vec<u64>,
+    /// Set bits of `has` before each word.
+    ranks: Vec<u32>,
+    /// Row starts of the nodes that have edges, then the edge count.
+    starts: Vec<u32>,
     pub dst: Vec<u32>,
     pub w: Vec<f32>,
 }
@@ -35,11 +39,18 @@ impl Adjacency {
         // ordering is imposed: A* relaxation is order-independent, and the input edge
         // order (builder emission order) keeps results deterministic.
         assert!(src.len() <= u32::MAX as usize, "adjacency edge count exceeds u32 offsets");
-        let mut counts = vec![0u32; nodes];
-        for &s in src { counts[s as usize] += 1; }
-        let mut offsets = vec![0u32; nodes + 1];
-        for i in 0..nodes { offsets[i + 1] = offsets[i] + counts[i]; }
-        let mut cur = offsets[..nodes].to_vec();
+        let mut has = vec![0u64; nodes.div_ceil(64)];
+        for &s in src {
+            assert!((s as usize) < nodes, "edge source out of range");
+            has[s as usize >> 6] |= 1 << (s & 63);
+        }
+        let mut rows = 0;
+        let ranks: Vec<u32> = has.iter().map(|w| { rows += w.count_ones(); rows - w.count_ones() }).collect();
+        let row = |s: u32| (ranks[s as usize >> 6] + (has[s as usize >> 6] & ((1 << (s & 63)) - 1)).count_ones()) as usize;
+        let mut starts = vec![0u32; rows as usize + 1];
+        for &s in src { starts[row(s) + 1] += 1; }
+        for i in 0..rows as usize { starts[i + 1] += starts[i]; }
+        let mut cur = starts.clone();
 
         let len = dst.len();
         let mut adst = vec![0u32; len];
@@ -47,7 +58,7 @@ impl Adjacency {
         let mut adata = if data.is_some() { vec![T::default(); len] } else { Vec::new() };
 
         for i in 0..src.len() {
-            let s = src[i] as usize;
+            let s = row(src[i]);
             let p = cur[s] as usize;
             adst[p] = dst[i];
             aw[p] = w[i];
@@ -57,15 +68,29 @@ impl Adjacency {
             cur[s] += 1;
         }
 
-        (Adjacency { nodes, offsets, dst: adst, w: aw }, adata)
+        (Adjacency { nodes, has, ranks, starts, dst: adst, w: aw }, adata)
+    }
+
+    /// Whether `u` has any edge.
+    #[inline(always)]
+    pub fn has(&self, u: u32) -> bool {
+        self.has.get(u as usize >> 6).is_some_and(|w| w >> (u & 63) & 1 != 0)
+    }
+
+    /// The slots of `u`'s edges in `dst` and `w`.
+    #[inline]
+    pub fn row(&self, u: u32) -> std::ops::Range<usize> {
+        if !self.has(u) {
+            return 0..0;
+        }
+        let i = u as usize >> 6;
+        let r = (self.ranks[i] + (self.has[i] & ((1 << (u & 63)) - 1)).count_ones()) as usize;
+        self.starts[r] as usize..self.starts[r + 1] as usize
     }
 
     pub fn neighbors(&self, u: u32) -> (&[u32], &[f32]) {
-        let u = u as usize;
-        if u >= self.nodes { return (&[], &[]); }
-        let s = self.offsets[u] as usize;
-        let e = self.offsets[u + 1] as usize;
-        (&self.dst[s..e], &self.w[s..e])
+        let row = self.row(u);
+        (&self.dst[row.clone()], &self.w[row])
     }
 }
 
@@ -207,28 +232,12 @@ impl Iterator for WalkIter<'_> {
 pub struct NeighborProvider {
     pub macro_edges: Adjacency,
     pub macro_data: Vec<MacroEdgeData>,
-    /// One bit per node: does it have any outgoing macro edge? Only ~0.08% of nodes
-    /// do, yet the search probes macro adjacency on every expansion — this bitmap
-    /// (140 KB at 1.1M nodes, L2-resident) replaces a guaranteed random access into
-    /// the multi-MB offsets array with one bit test.
-    has_src: Vec<u64>,
-}
-
-fn build_has_src(nodes: usize, src: &[u32]) -> Vec<u64> {
-    let mut bm = vec![0u64; nodes.div_ceil(64)];
-    for &s in src {
-        let i = s as usize;
-        if i < nodes {
-            bm[i >> 6] |= 1 << (i & 63);
-        }
-    }
-    bm
 }
 
 impl NeighborProvider {
     pub fn new(nodes: usize, macro_src: &[u32], macro_dst: &[u32], macro_w: &[f32]) -> Self {
         let (macro_edges, _) = Adjacency::build_with_data::<()>(nodes, macro_src, macro_dst, macro_w, None);
-        NeighborProvider { macro_edges, macro_data: Vec::new(), has_src: build_has_src(nodes, macro_src) }
+        NeighborProvider { macro_edges, macro_data: Vec::new() }
     }
 
     pub fn new_with_reqs(nodes: usize, macro_src: &[u32], macro_dst: &[u32], macro_w: &[f32], macro_kind_first: &[u32], macro_reqs: &[Vec<usize>]) -> Self {
@@ -238,7 +247,7 @@ impl NeighborProvider {
             .map(|(r, &k)| MacroEdgeData { reqs: r.clone(), kind_first: k })
             .collect();
         let (macro_edges, sorted_data) = Adjacency::build_with_data(nodes, macro_src, macro_dst, macro_w, Some(&data));
-        NeighborProvider { macro_edges, macro_data: sorted_data, has_src: build_has_src(nodes, macro_src) }
+        NeighborProvider { macro_edges, macro_data: sorted_data }
     }
 
     /// One-bit test for "does this node have any outgoing macro edge". The search
@@ -247,8 +256,7 @@ impl NeighborProvider {
     /// relaxation-set-neutral, hence bit-exact.
     #[inline(always)]
     pub fn has_macro(&self, u: u32) -> bool {
-        let i = u as usize;
-        (self.has_src.get(i >> 6).copied().unwrap_or(0) >> (i & 63)) & 1 != 0
+        self.macro_edges.has(u)
     }
 
     /// Fold the request's eligibility mask and quick-tele flag into per-slot allow flags
@@ -271,14 +279,9 @@ impl NeighborProvider {
     }
 
     pub fn macro_neighbors<'a>(&'a self, u: u32, macro_filter: Option<&'a MacroFilter>) -> impl Iterator<Item = (u32, f32)> + 'a {
-        let (md, _raw_w) = self.macro_edges.neighbors(u);
-        let base = {
-            let u = u as usize;
-            if u < self.macro_edges.offsets.len() - 1 { self.macro_edges.offsets[u] as usize } else { 0 }
-        };
         let raw_w = &self.macro_edges.w;
-        md.iter().copied().enumerate().filter_map(move |(i, d)| {
-            let slot = base + i;
+        self.macro_edges.row(u).filter_map(move |slot| {
+            let d = self.macro_edges.dst[slot];
             match macro_filter {
                 Some(f) => {
                     if f.allowed[slot] {

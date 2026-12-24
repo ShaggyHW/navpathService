@@ -22,8 +22,8 @@
 //! nodes, a sink region, small islands), which leaves those columns unusable for goals in
 //! the main SCC.
 
-use navpath_core::engine::heuristics::quantize_alt_ms;
-use navpath_core::snapshot::{ALT_SATURATED, ALT_UNREACHABLE};
+use crate::engine::heuristics::quantize_alt_ms;
+use crate::snapshot::{ALT_SATURATED, ALT_UNREACHABLE};
 use rayon::prelude::*;
 
 use super::components::Structure;
@@ -40,7 +40,7 @@ pub const LANDMARK_ALIGN: u32 = 16;
 
 /// Columns computed per table-writer batch: 16 landmarks x (fw, bw) u16 = one 64-byte
 /// cache line per node row, and 32 concurrent Dijkstras.
-const TABLE_BATCH: usize = 16;
+const TABLE_BATCH: usize = 8;
 
 /// Non-main dedicated SCCs may take at most this fraction of the budget (1/n).
 const MAX_POCKET_SHARE_DIV: usize = 4;
@@ -594,11 +594,11 @@ fn apply_fills(st: &Structure, plan: &AltPlan, tab: &mut [u16]) {
 /// Compute every landmark's forward (d(L, n)) and backward (d(n, L)) column and write
 /// them, quantized, into the interleaved `[node][landmark][fw, bw]` table.
 ///
-/// Columns are produced in batches of [`TABLE_BATCH`] landmarks (2 x 16 Dijkstras in
+/// Columns are produced in batches of [`TABLE_BATCH`] landmarks (2 x 8 Dijkstras in
 /// parallel) and quantized while being scattered block-wise into the table, so only one
 /// batch of columns is ever alive next to the table — instead of every f32 forward and
 /// backward column (~600 MB at 1.17M nodes / 64 landmarks) plus the table (roadmap
-/// T5.1). Each batch writes exactly one 64-byte line per node row. Values are
+/// T5.1). Values are
 /// bit-identical to the old all-at-once transpose: same distances (see the `dijkstra`
 /// module docs), same quantizer, same layout.
 pub fn write_table(g: &AltGraph, landmarks: &[u32]) -> Vec<u16> {
@@ -735,7 +735,7 @@ pub fn table_stats(st: &Structure, tab: &[u16], l: usize) -> TableStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::components::walk_components;
+    use crate::alt_build::components::walk_components;
 
     /// Symmetric line 0-1-2-3 (weights implied: cardinal 300 ms) + isolated pair 4-5.
     fn line_csr() -> (Vec<u32>, Vec<u32>, Vec<u8>) {

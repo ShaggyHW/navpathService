@@ -15,6 +15,7 @@ compile_error!(
      re-add the flag (compose it into RUSTFLAGS) or enable the `allow-baseline-cpu` feature"
 );
 
+pub mod alt_build;
 pub mod snapshot;
 pub mod eligibility;
 pub mod engine;

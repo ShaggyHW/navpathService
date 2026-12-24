@@ -48,6 +48,14 @@ pub struct Profile {
     pub origin_gates: Vec<crate::gates::OriginGate>,
 }
 
+/// A request's `profile`, unparsed: resolved through [`resolve_profile`], which parses it
+/// only when these exact bytes are new.
+type RawProfile = Box<serde_json::value::RawValue>;
+
+fn empty_profile() -> RawProfile {
+    serde_json::value::RawValue::from_string("{}".into()).expect("valid JSON")
+}
+
 fn req_has_quick_tele(reqs: &[RequirementKV]) -> bool {
     req_flag(reqs, "hasQuickTele")
 }
@@ -515,7 +523,9 @@ pub struct RouteRequest {
     // Spec format: coordinates
     #[serde(default)] pub start: Option<NodeTile>,
     #[serde(default)] pub goal: Option<NodeTile>,
-    #[serde(default)] pub profile: Profile,
+    #[serde(default = "empty_profile")] pub profile: RawProfile,
+    /// Instead of `profile`: the id `POST /profile` gave for it.
+    #[serde(default)] pub profile_id: Option<String>,
     #[serde(default)] pub options: RouteOptions,
     // Surge, Dive and Escape abilities
     #[serde(default)] pub surge: SurgeConfig,
@@ -1292,7 +1302,7 @@ struct RouteJob {
     cur: Arc<SnapshotState>,
     /// Per-profile search artifacts; None on cache/sub-path hits (no search runs).
     artifacts: Option<Arc<engine_adapter::ProfileArtifacts>>,
-    mask: navpath_core::eligibility::EligibilityMask,
+    mask: Arc<navpath_core::eligibility::EligibilityMask>,
     sid: u32,
     gid: u32,
     /// `/route_area`: the goal set (`gid` is its representative); None on `/route`.
@@ -1338,7 +1348,57 @@ impl Payload {
     }
 }
 
+/// Where a job's search stands when a worker thread takes it over.
+enum SearchStart {
+    Fresh,
+    /// Its first slice ran out of pops after this many microseconds; the contexts hold it.
+    Paused(crate::PooledContexts, u64),
+    /// The plain search is done (in this many microseconds) but enters a danger area.
+    Plain(engine_adapter::SearchOutcome, Option<u32>, u64),
+}
+
+/// Whether a search may start on the reactor thread that received the request: only while
+/// at most half as many searches run as there are such threads. The others then keep
+/// serving connections, and under load every search goes to a worker thread.
+fn inline_allowed(permits: &crate::SearchPermits) -> bool {
+    let searching = permits.total() - permits.available(); // this one's permit included
+    searching <= (tokio::runtime::Handle::current().metrics().num_workers() / 2).max(1)
+}
+
 impl RouteJob {
+    /// Run the first slice of the search on the calling (reactor) thread: most routes finish
+    /// in it, payload included, without a trip to a worker thread. `Err` = what is left.
+    fn run_inline(
+        &self,
+        engine: engine_adapter::EngineChoice,
+        cancel: &std::sync::atomic::AtomicBool,
+        pool: &Arc<crate::ContextPool>,
+        permits: &crate::SearchPermits,
+    ) -> Result<RouteTaskOut, SearchStart> {
+        if !inline_allowed(permits) {
+            return Err(SearchStart::Fresh);
+        }
+        let Some(slice) = engine_adapter::first_slice(self.snap().counts().nodes as usize) else { return Err(SearchStart::Fresh) };
+        let t_search = std::time::Instant::now();
+        let mut lease = pool.checkout();
+        lease.slice = slice;
+        let (outcome, entry) = self.run_search_plain(engine, cancel, &mut lease);
+        let us = t_search.elapsed().as_micros() as u64;
+        if outcome.res.status == navpath_core::SearchStatus::BudgetExceeded {
+            return Err(SearchStart::Paused(lease, us));
+        }
+        drop(lease);
+        if self.enters_danger(&outcome) || outcome.res.path.len() > INLINE_HIT_PAYLOAD_NODES {
+            return Err(SearchStart::Plain(outcome, entry, us));
+        }
+        Ok(self.finish(outcome, entry, us))
+    }
+
+    /// Whether a plain result has to be searched again around the danger areas.
+    fn enters_danger(&self, outcome: &engine_adapter::SearchOutcome) -> bool {
+        self.danger.as_deref().is_some_and(|d| outcome.res.found && d.path_enters(&outcome.res.path, !self.used_virtual_start))
+    }
+
     fn snap(&self) -> &Arc<navpath_core::Snapshot> {
         self.cur.snapshot.as_ref().expect("route jobs are only built for a loaded snapshot")
     }
@@ -1363,7 +1423,8 @@ impl RouteJob {
     }
 
     /// One fresh search on `engine`, observing `cancel`. The contexts return to the pool
-    /// when this returns, before payload building.
+    /// when this returns, before payload building. The last value is the search time in
+    /// microseconds, including what ran before `start`.
     ///
     /// Danger avoidance runs the normal search FIRST: penalties only ever add cost, so
     /// an optimal path that enters no danger tile is also optimal with the penalties —
@@ -1374,15 +1435,39 @@ impl RouteJob {
         engine: engine_adapter::EngineChoice,
         cancel: &std::sync::atomic::AtomicBool,
         pool: &Arc<crate::ContextPool>,
+        start: SearchStart,
+    ) -> (engine_adapter::SearchOutcome, Option<u32>, u64) {
+        let t_search = std::time::Instant::now();
+        let mut before_us = 0;
+        let (outcome, entry) = match start {
+            SearchStart::Fresh => self.run_search_plain(engine, cancel, &mut pool.checkout()),
+            SearchStart::Paused(mut lease, us) => {
+                before_us = us;
+                lease.slice = engine_adapter::Slice::Rest;
+                self.run_search_plain(engine, cancel, &mut lease)
+            }
+            SearchStart::Plain(outcome, entry, us) => {
+                before_us = us;
+                (outcome, entry)
+            }
+        };
+        let (outcome, entry) = if self.enters_danger(&outcome) && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            self.run_search_avoiding(outcome, entry, cancel, pool)
+        } else {
+            (outcome, entry)
+        };
+        (outcome, entry, before_us + t_search.elapsed().as_micros() as u64)
+    }
+
+    /// The danger-avoiding search for a plain result that enters a danger tile.
+    fn run_search_avoiding(
+        &self,
+        outcome: engine_adapter::SearchOutcome,
+        entry: Option<u32>,
+        cancel: &std::sync::atomic::AtomicBool,
+        pool: &Arc<crate::ContextPool>,
     ) -> (engine_adapter::SearchOutcome, Option<u32>) {
-        let (outcome, entry) = self.run_search_plain(engine, cancel, pool);
         let Some(danger) = self.danger.as_deref() else { return (outcome, entry) };
-        if !outcome.res.found
-            || !danger.path_enters(&outcome.res.path, !self.used_virtual_start)
-            || cancel.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return (outcome, entry);
-        }
         let arts = self.artifacts.as_ref().expect("profile artifacts resolved for fresh searches");
         let neighbors = self.cur.neighbors.clone().expect("neighbors are loaded with the snapshot");
         let mut lease = pool.checkout();
@@ -1412,12 +1497,11 @@ impl RouteJob {
         &self,
         engine: engine_adapter::EngineChoice,
         cancel: &std::sync::atomic::AtomicBool,
-        pool: &Arc<crate::ContextPool>,
+        lease: &mut crate::PooledContexts,
     ) -> (engine_adapter::SearchOutcome, Option<u32>) {
         let arts = self.artifacts.as_ref().expect("profile artifacts resolved for fresh searches");
         let cur = &self.cur;
         let neighbors = cur.neighbors.clone().expect("neighbors are loaded with the snapshot");
-        let mut lease = pool.checkout();
         if let Some(goals) = self.goals.as_deref() {
             return if self.used_virtual_start {
                 engine_adapter::run_area_route_virtual_start(
@@ -1431,7 +1515,7 @@ impl RouteJob {
                     arts,
                     cur.canonical_grid.clone(),
                     engine,
-                    &mut lease,
+                    lease,
                 )
             } else {
                 (
@@ -1448,7 +1532,7 @@ impl RouteJob {
                         arts,
                         cur.canonical_grid.clone(),
                         engine,
-                        &mut lease,
+                        lease,
                     ),
                     None,
                 )
@@ -1465,7 +1549,7 @@ impl RouteJob {
                 arts,
                 cur.canonical_grid.clone(),
                 engine,
-                &mut lease,
+                lease,
             )
         } else {
             (
@@ -1481,7 +1565,7 @@ impl RouteJob {
                     arts,
                     cur.canonical_grid.clone(),
                     engine,
-                    &mut lease,
+                    lease,
                 ),
                 None,
             )
@@ -1805,6 +1889,102 @@ fn request_mask(snap: &navpath_core::Snapshot, profile: &Profile) -> navpath_cor
     )
 }
 
+/// Everything a request derives from its `profile` alone, for one snapshot generation.
+pub struct ResolvedProfile {
+    raw: Box<str>,
+    /// What `profile_id` names this profile by: a hash of `raw`.
+    id: String,
+    quick_tele: bool,
+    portable_fairy: bool,
+    avoid_danger: bool,
+    /// Eligibility with the gated keys' tags forced off.
+    mask: Arc<navpath_core::eligibility::EligibilityMask>,
+    gates: Arc<crate::gates::RequestGates>,
+    key: crate::ProfileKey,
+    artifacts: OnceLock<Arc<engine_adapter::ProfileArtifacts>>,
+}
+
+impl ResolvedProfile {
+    fn danger(&self, cur: &SnapshotState) -> Option<Arc<crate::danger::DangerAreas>> {
+        if self.avoid_danger { cur.active_danger().cloned() } else { None }
+    }
+
+    fn artifacts(&self, cur: &SnapshotState, neighbors: &navpath_core::NeighborProvider) -> Arc<engine_adapter::ProfileArtifacts> {
+        self.artifacts
+            .get_or_init(|| profile_artifacts(cur, neighbors, &self.key, &self.mask, self.quick_tele, self.portable_fairy, &self.gates))
+            .clone()
+    }
+}
+
+/// Profiles kept per snapshot generation; clients repeat one verbatim across many requests.
+const RESOLVED_PROFILES: usize = 16;
+
+/// The profile a request names by id, or else the one it carries. An id is known from the
+/// profile's last use until [`RESOLVED_PROFILES`] others were used, the snapshot was
+/// reloaded or the service restarted; after that the client gets a 409 and registers again.
+fn request_profile(
+    cur: &SnapshotState,
+    snap: &navpath_core::Snapshot,
+    raw: &serde_json::value::RawValue,
+    id: Option<&str>,
+) -> Result<Arc<ResolvedProfile>, (StatusCode, String)> {
+    let Some(id) = id else { return resolve_profile(cur, snap, raw) };
+    if let Ok(mut seen) = cur.profile_cache.resolved.lock() {
+        if let Some(i) = seen.iter().position(|p| p.id == id) {
+            seen[..=i].rotate_right(1);
+            return Ok(seen[0].clone());
+        }
+    }
+    Err((StatusCode::CONFLICT, "unknown profile_id; send the profile to POST /profile again".into()))
+}
+
+/// `POST /profile`: the body is a `profile` object; the answer is the id that stands for it
+/// in later requests (`profile_id`), so they need not carry it.
+pub async fn register_profile(State(state): State<AppState>, Json(raw): Json<RawProfile>) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cur: Arc<SnapshotState> = state.current.load_full();
+    let Some(snap) = cur.snapshot.as_ref() else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "snapshot not loaded".into()));
+    };
+    let profile = resolve_profile(&cur, snap, &raw)?;
+    Ok(Json(serde_json::json!({ "profile_id": profile.id })))
+}
+
+/// Parse and resolve a request's profile, or reuse the result for byte-identical input.
+/// The memo belongs to the snapshot generation, so a reload starts empty.
+fn resolve_profile(cur: &SnapshotState, snap: &navpath_core::Snapshot, raw: &serde_json::value::RawValue) -> Result<Arc<ResolvedProfile>, (StatusCode, String)> {
+    let raw = raw.get();
+    if let Ok(mut seen) = cur.profile_cache.resolved.lock() {
+        if let Some(i) = seen.iter().position(|p| *p.raw == *raw) {
+            seen[..=i].rotate_right(1);
+            return Ok(seen[0].clone());
+        }
+    }
+    // Same status as the JSON extractor gives a body whose fields have the wrong types.
+    let profile: Profile = serde_json::from_str(raw)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("Failed to deserialize the JSON body into the target type: profile: {e}")))?;
+    let (quick_tele, portable_fairy) = (req_has_quick_tele(&profile.requirements), req_has_portable_fairy(&profile.requirements));
+    let mut mask = request_mask(snap, &profile);
+    // Origin gates: gated keys' tags are forced off in `mask` (no origin use) and come
+    // back as anchored hops from their areas (see crate::gates).
+    let gates = Arc::new(crate::gates::apply(snap, &cur.globals, &profile.origin_gates, &mut mask));
+    let resolved = Arc::new(ResolvedProfile {
+        raw: raw.into(),
+        id: blake3::hash(raw.as_bytes()).to_hex()[..32].to_string(),
+        quick_tele,
+        portable_fairy,
+        avoid_danger: req_avoid_danger(&profile.requirements),
+        key: (crate::pack_mask_bits(&mask.satisfied), quick_tele, portable_fairy, gates.key.clone()),
+        mask: Arc::new(mask),
+        gates,
+        artifacts: OnceLock::new(),
+    });
+    if let Ok(mut seen) = cur.profile_cache.resolved.lock() {
+        seen.insert(0, resolved.clone());
+        seen.truncate(RESOLVED_PROFILES);
+    }
+    Ok(resolved)
+}
+
 /// The profile's per-snapshot search artifacts, from the LRU or built (and cached).
 fn profile_artifacts(
     cur: &SnapshotState,
@@ -1815,7 +1995,7 @@ fn profile_artifacts(
     portable_fairy: bool,
     gates: &crate::gates::RequestGates,
 ) -> Arc<engine_adapter::ProfileArtifacts> {
-    let hit = cur.profile_cache.lock().ok().and_then(|mut c| c.get(profile_key).cloned());
+    let hit = cur.profile_cache.artifacts.lock().ok().and_then(|mut c| c.get(profile_key).cloned());
     match hit {
         Some(a) => a,
         None => {
@@ -1835,7 +2015,7 @@ fn profile_artifacts(
                 portable_fairy,
                 anchored,
             ));
-            if let Ok(mut c) = cur.profile_cache.lock() {
+            if let Ok(mut c) = cur.profile_cache.artifacts.lock() {
                 c.put(profile_key.clone(), built.clone());
             }
             built
@@ -1894,28 +2074,22 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
         return Err((StatusCode::BAD_REQUEST, "start_id/goal_id out of range".into()));
     }
 
-    let quick_tele = req_has_quick_tele(&req.profile.requirements);
-    let portable_fairy = req_has_portable_fairy(&req.profile.requirements);
-    let danger = if req_avoid_danger(&req.profile.requirements) { cur.active_danger().cloned() } else { None };
-
-    let mut mask = request_mask(snap, &req.profile);
-    // Origin gates: gated keys' tags are forced off in `mask` (no origin use) and come
-    // back as anchored hops from their areas (see crate::gates).
-    let gates = Arc::new(crate::gates::apply(snap, &cur.globals, &req.profile.origin_gates, &mut mask));
+    let profile = request_profile(&cur, snap, &req.profile, req.profile_id.as_deref())?;
+    let (quick_tele, portable_fairy) = (profile.quick_tele, profile.portable_fairy);
+    let danger = profile.danger(&cur);
 
     // Route results are pure functions of (snapshot, endpoints, eligibility, seed);
     // repeated requests hit the per-snapshot LRU and skip the search entirely (payload
     // is still rebuilt per request so one entry serves every options combination).
-    let mask_bits = crate::pack_mask_bits(&mask.satisfied);
-    let profile_key: crate::ProfileKey = (mask_bits.clone(), quick_tele, portable_fairy, gates.key.clone());
+    let profile_key = profile.key.clone();
     let cache_key = crate::RouteCacheKey {
         virtual_start: used_virtual_start,
         sid: if used_virtual_start { 0 } else { sid },
         gid,
-        mask_bits,
+        mask_bits: profile_key.0.clone(),
         quick_tele,
         portable_fairy,
-        gate_key: gates.key.clone(),
+        gate_key: profile.gates.key.clone(),
         seed: if crate::cache_ignore_seed() { None } else { req.seed },
         avoid_danger: danger.is_some(),
     };
@@ -1988,7 +2162,7 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
     let mut job = RouteJob {
         cur: cur.clone(),
         artifacts: None,
-        mask,
+        mask: profile.mask.clone(),
         sid,
         gid,
         goals: None,
@@ -2005,7 +2179,7 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
         virtual_start_from,
         index_subpath: cur.subpath_cache.is_some() && !used_virtual_start && seed.is_none(),
         danger,
-        gates: gates.clone(),
+        gates: profile.gates.clone(),
     };
 
     // ---- Cache / sub-path hit: no search, no permit. ----
@@ -2037,8 +2211,7 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
     // quick_tele), so misses resolve them from the per-snapshot LRU instead of
     // rebuilding. Cheap (a lock + at worst one ~1.7k-slot scan). Resolved before the
     // precheck, which reads the profile's reachability view (T3.14).
-    let artifacts: Arc<engine_adapter::ProfileArtifacts> =
-        profile_artifacts(&cur, neighbors.as_ref(), &profile_key, &job.mask, quick_tele, portable_fairy, &gates);
+    let artifacts = profile.artifacts(&cur, neighbors);
 
     // Exact reachability precheck (roadmap 4.1): eligibility never gates walk edges,
     // so "can this goal be reached at all under this profile" is decided on the
@@ -2103,7 +2276,10 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
     let race = race_possible && {
         let worth = !race_gate() || {
             let start_node = if used_virtual_start { None } else { Some(sid) };
-            engine_adapter::race_hint(snap, &artifacts, start_node, gid).worth_racing(uni_primary)
+            match start_node {
+                Some(s) if uni_primary => engine_adapter::start_blind(snap, s, gid),
+                _ => engine_adapter::race_hint(snap, &artifacts, start_node, gid).worth_racing(uni_primary),
+            }
         };
         if !worth {
             metrics.race_gated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2134,20 +2310,23 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
     let mut disconnect_guard = CancelOnDrop(cancel_flags.clone(), false);
     let ctx_pool = state.ctx_pool.clone();
 
-    let work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<RouteTaskOut, String>> + Send>> = if !race {
-        let job = job.clone();
-        let cancel = cancel_flags[0].clone();
-        let join = tokio::task::spawn_blocking(move || {
-            let t_search = std::time::Instant::now();
-            let (outcome, virtual_entry) = job.run_search(single_engine, &cancel, &ctx_pool);
-            let search_us = t_search.elapsed().as_micros() as u64;
-            drop(permit);
-            job.finish(outcome, virtual_entry, search_us)
-        });
-        Box::pin(async move { join.await.map_err(|e| e.to_string()) })
-    } else {
-        Box::pin(run_race(
-            RaceSetup {
+    // Most routes finish within a few hundred pops, less work than handing them to another
+    // thread and back: start here and move only the rest. The race, if any, starts then:
+    // its hint also fires for the shortest walks, which need no second engine.
+    let inline = job.run_inline(if race { primary } else { single_engine }, &cancel_flags[0], &ctx_pool, &state.search_permits);
+    let work = async {
+        let begun = match inline {
+            Ok(out) => {
+                metrics.inline_searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if race {
+                    metrics.race_hedge_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok(out);
+            }
+            Err(begun) => begun,
+        };
+        if race {
+            let setup = RaceSetup {
                 job: job.clone(),
                 pool: ctx_pool,
                 permits: state.search_permits.clone(),
@@ -2156,9 +2335,17 @@ pub async fn route(State(state): State<AppState>, Json(mut req): Json<RouteReque
                 primary,
                 hedge,
                 delay: race_hedge_delay(),
-            },
-            permit,
-        ))
+            };
+            return run_race(setup, permit, begun).await;
+        }
+        let (job, cancel) = (job.clone(), cancel_flags[0].clone());
+        tokio::task::spawn_blocking(move || {
+            let (outcome, virtual_entry, search_us) = job.run_search(single_engine, &cancel, &ctx_pool, begun);
+            drop(permit);
+            job.finish(outcome, virtual_entry, search_us)
+        })
+        .await
+        .map_err(|e| e.to_string())
     };
     let out = match tokio::time::timeout(route_deadline(), work).await {
         Ok(Ok(out)) => out,
@@ -2353,13 +2540,12 @@ fn spawn_race_arm(
     permit: tokio::sync::OwnedSemaphorePermit,
     claimed: &Arc<std::sync::atomic::AtomicBool>,
     tx: &tokio::sync::mpsc::Sender<RaceMsg>,
+    begun: SearchStart,
 ) {
     let (job, pool, flags) = (setup.job.clone(), setup.pool.clone(), setup.flags.clone());
     let (claimed, tx) = (claimed.clone(), tx.clone());
     tokio::task::spawn_blocking(move || {
-        let t_search = std::time::Instant::now();
-        let (outcome, virtual_entry) = job.run_search(engine, &flags[idx], &pool);
-        let search_us = t_search.elapsed().as_micros() as u64;
+        let (outcome, virtual_entry, search_us) = job.run_search(engine, &flags[idx], &pool, begun);
         drop(permit);
         let won = stable(&outcome)
             && claimed
@@ -2379,12 +2565,12 @@ fn spawn_race_arm(
 
 /// Run the primary engine and, per the hedge policy, the other engine; serve the first
 /// stable result. If both arms truncate, the better truncated result is served.
-async fn run_race(setup: RaceSetup, primary_permit: tokio::sync::OwnedSemaphorePermit) -> Result<RouteTaskOut, String> {
+async fn run_race(setup: RaceSetup, primary_permit: tokio::sync::OwnedSemaphorePermit, begun: SearchStart) -> Result<RouteTaskOut, String> {
     use std::sync::atomic::Ordering::Relaxed;
     let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<RaceMsg>(2);
     let (primary, hedge, delay) = (setup.primary, setup.hedge, setup.delay);
-    spawn_race_arm(&setup, primary, 0, primary_permit, &claimed, &tx);
+    spawn_race_arm(&setup, primary, 0, primary_permit, &claimed, &tx, begun);
 
     // Start the hedge: needs a spare permit (T3.1). Our sender is dropped once the hedge
     // is decided, so the channel closes when every started arm has reported (or died).
@@ -2392,7 +2578,7 @@ async fn run_race(setup: RaceSetup, primary_permit: tokio::sync::OwnedSemaphoreP
         match setup.permits.try_acquire_hedge() {
             Some(p) => {
                 setup.metrics.race_runs.fetch_add(1, Relaxed);
-                spawn_race_arm(setup, hedge, 1, p, &claimed, tx);
+                spawn_race_arm(setup, hedge, 1, p, &claimed, tx, SearchStart::Fresh);
                 true
             }
             None => {
@@ -2494,7 +2680,9 @@ pub struct AreaRouteRequest {
     /// The area as a rectangle; `goal_tiles` (any tiles, any planes) is unioned with it.
     #[serde(default)] pub goal_area: Option<GoalArea>,
     #[serde(default)] pub goal_tiles: Option<Vec<NodeTile>>,
-    #[serde(default)] pub profile: Profile,
+    #[serde(default = "empty_profile")] pub profile: RawProfile,
+    /// Instead of `profile`: the id `POST /profile` gave for it.
+    #[serde(default)] pub profile_id: Option<String>,
     #[serde(default)] pub options: RouteOptions,
     #[serde(default)] pub surge: SurgeConfig,
     #[serde(default)] pub dive: DiveConfig,
@@ -2678,20 +2866,14 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
     let start_node = if used_virtual_start { None } else { Some(sid) };
     let mut targets = entry_tiles(snap, &cur.globals, &resolved, start_node);
 
-    let quick_tele = req_has_quick_tele(&req.profile.requirements);
-    let portable_fairy = req_has_portable_fairy(&req.profile.requirements);
-    let danger = if req_avoid_danger(&req.profile.requirements) { cur.active_danger().cloned() } else { None };
-    let mut mask = request_mask(snap, &req.profile);
-    let gates = Arc::new(crate::gates::apply(snap, &cur.globals, &req.profile.origin_gates, &mut mask));
-    let mask_bits = crate::pack_mask_bits(&mask.satisfied);
-    let profile_key: crate::ProfileKey = (mask_bits, quick_tele, portable_fairy, gates.key.clone());
-    let artifacts = profile_artifacts(&cur, neighbors.as_ref(), &profile_key, &mask, quick_tele, portable_fairy, &gates);
+    let profile = request_profile(&cur, snap, &req.profile, req.profile_id.as_deref())?;
+    let artifacts = profile.artifacts(&cur, neighbors);
 
     // Exact reachability (as /route's precheck): keep the tiles in components the
     // profile can reach from this start; none left = found=false, no search.
     if let Some(cg) = cur.comp_graph.as_ref() {
         let comps = snap.comp_ids();
-        let reach = artifacts.reach(cg, &mask).reachable_comps(start_node.map(|s| comps[s as usize]));
+        let reach = artifacts.reach(cg, &profile.mask).reachable_comps(start_node.map(|s| comps[s as usize]));
         targets.retain(|&n| reach(comps[n as usize]));
     }
     let resolved_count = resolved.len();
@@ -2734,14 +2916,14 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
     let job = Arc::new(RouteJob {
         cur: cur.clone(),
         artifacts: Some(artifacts),
-        mask,
+        mask: profile.mask.clone(),
         sid,
         gid,
         goals: Some(goals.clone()),
         used_virtual_start,
         seed,
-        quick_tele,
-        portable_fairy,
+        quick_tele: profile.quick_tele,
+        portable_fairy: profile.portable_fairy,
         return_geometry: req.options.return_geometry,
         only_actions: req.options.only_actions,
         surge: req.surge,
@@ -2751,8 +2933,8 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
         virtual_start_from: if used_virtual_start { req.start.as_ref().map(|c| (c.wx, c.wy, c.plane)) } else { None },
         // Area results stay out of the shared caches: /route is unaffected.
         index_subpath: false,
-        danger,
-        gates,
+        danger: profile.danger(&cur),
+        gates: profile.gates.clone(),
     });
 
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2766,14 +2948,23 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
     }
     let mut disconnect_guard = CancelOnDrop(cancel.clone(), false);
     let (task_job, task_cancel, pool) = (job.clone(), cancel.clone(), state.ctx_pool.clone());
-    let join = tokio::task::spawn_blocking(move || {
-        let t_search = std::time::Instant::now();
-        let (outcome, virtual_entry) = task_job.run_search(engine, &task_cancel, &pool);
-        let search_us = t_search.elapsed().as_micros() as u64;
-        drop(permit);
-        task_job.finish(outcome, virtual_entry, search_us)
-    });
-    let out = match tokio::time::timeout(route_deadline(), join).await {
+    let offload = |begun: SearchStart| async move {
+        tokio::task::spawn_blocking(move || {
+            let (outcome, virtual_entry, search_us) = task_job.run_search(engine, &task_cancel, &pool, begun);
+            drop(permit);
+            task_job.finish(outcome, virtual_entry, search_us)
+        })
+        .await
+    };
+    let inline = job.run_inline(engine, &cancel, &state.ctx_pool, &state.search_permits);
+    let out = match inline {
+        Ok(out) => {
+            metrics.inline_searches.fetch_add(1, Relaxed);
+            Ok(Ok(out))
+        }
+        Err(begun) => tokio::time::timeout(route_deadline(), offload(begun)).await,
+    };
+    let out = match out {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         Err(_) => {
@@ -2839,6 +3030,212 @@ pub async fn route_area(State(state): State<AppState>, Json(mut req): Json<AreaR
     Ok(json_response(&resp, size_hint))
 }
 
+/// Most legs one `/route_batch` request may carry.
+pub const MAX_BATCH_LEGS: usize = 4096;
+/// Workers a batch gets unless it asks for another number, and the most it can ask for.
+const BATCH_THREADS: usize = 8;
+const MAX_BATCH_THREADS: usize = 16;
+/// Legs a worker takes at a time.
+const BATCH_CHUNK: usize = 8;
+
+/// Many tile-to-tile routes that share one profile, options and ability state.
+#[derive(Debug, Deserialize)]
+pub struct BatchRequest {
+    /// `[start x, y, plane, goal x, y, plane]` per leg.
+    pub legs: Vec<[i32; 6]>,
+    #[serde(default = "empty_profile")] pub profile: RawProfile,
+    /// Instead of `profile`: the id `POST /profile` gave for it.
+    #[serde(default)] pub profile_id: Option<String>,
+    #[serde(default)] pub options: RouteOptions,
+    #[serde(default)] pub surge: SurgeConfig,
+    #[serde(default)] pub dive: DiveConfig,
+    #[serde(default)] pub escape: EscapeConfig,
+    #[serde(default = "default_hop_model")] pub hop_model: u32,
+    /// Upper bound on the workers; the service uses fewer when it is busy.
+    #[serde(default)] pub threads: Option<usize>,
+}
+
+/// One leg's result: the `/route` fields that vary per route. `cost` is null when no route
+/// was found; `error` marks a leg that `/route` would have refused.
+#[derive(Serialize, Default)]
+struct BatchLeg {
+    found: bool,
+    cost: Option<f32>,
+    length_tiles: usize,
+    #[serde(skip_serializing_if = "Option::is_none")] path: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")] reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] actions: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")] geometry: Option<Box<serde_json::value::RawValue>>,
+}
+
+/// `POST /route_batch`: `{"legs": [...], "duration_us"}`, results in request order. Every
+/// leg is the unseeded `/route` answer, computed without the result caches and without a
+/// race. The batch holds one search permit per worker: the first like any request (503
+/// when there is none), the others only from spare capacity.
+pub async fn route_batch(State(state): State<AppState>, Json(req): Json<BatchRequest>) -> RouteResult {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let start = std::time::Instant::now();
+    let metrics = state.metrics.clone();
+    metrics.batch_requests.fetch_add(1, Relaxed);
+    if !state.ready.load(std::sync::atomic::Ordering::Acquire) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "warming up (snapshot populate / context pre-warm); retry".into()));
+    }
+    if req.legs.len() > MAX_BATCH_LEGS {
+        return Err((StatusCode::BAD_REQUEST, format!("too many legs: {} (max {MAX_BATCH_LEGS})", req.legs.len())));
+    }
+    let cur: Arc<SnapshotState> = state.current.load_full();
+    if cur.snapshot.is_none() || cur.neighbors.is_none() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "snapshot not loaded".into()));
+    }
+    let Some(first) = state.search_permits.try_acquire() else {
+        metrics.semaphore_rejects.fetch_add(1, Relaxed);
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "search capacity exhausted; retry".into()));
+    };
+    let workers = req.threads.unwrap_or(BATCH_THREADS).clamp(1, MAX_BATCH_THREADS).min(req.legs.len().div_ceil(BATCH_CHUNK).max(1));
+    let mut permits = vec![first];
+    while permits.len() < workers {
+        let Some(p) = state.search_permits.try_acquire_hedge() else { break };
+        permits.push(p);
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    /// Set on every exit, including a dropped connection: a finished batch ignores it.
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _cancel_guard = CancelOnDrop(cancel.clone());
+    let pool = state.ctx_pool.clone();
+    let task_metrics = metrics.clone();
+    let work = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, (StatusCode, String)> {
+        let (snap, neighbors) = (cur.snapshot.as_ref().expect("checked"), cur.neighbors.as_ref().expect("checked"));
+        let profile = request_profile(&cur, snap, &req.profile, req.profile_id.as_deref())?;
+        let artifacts = profile.artifacts(&cur, neighbors);
+        // The engine /route runs first (its primary when racing is configured).
+        let race_possible = race_enabled() && engine_adapter::bidir_enabled() && cur.neighbors_rev.is_some();
+        let engine = match (race_possible, primary_is_uni(None, cur.canonical_grid.is_some())) {
+            (false, _) => engine_adapter::EngineChoice::Policy,
+            (true, true) => engine_adapter::EngineChoice::Uni,
+            (true, false) => engine_adapter::EngineChoice::Bidir,
+        };
+        let m = &task_metrics;
+        let solve = |job: &mut RouteJob, leg: &[i32; 6]| -> BatchLeg {
+            let [sx, sy, sp, gx, gy, gp] = *leg;
+            let Some(gid) = snap.find_node(gx, gy, gp) else {
+                m.batch_errors.fetch_add(1, Relaxed);
+                return BatchLeg { error: Some("goal tile not found in snapshot"), ..Default::default() };
+            };
+            let sid = snap.find_node(sx, sy, sp);
+            job.gid = gid;
+            job.sid = sid.unwrap_or(0);
+            job.used_virtual_start = sid.is_none();
+            job.virtual_start_from = sid.is_none().then_some((sx, sy, sp));
+            if let Some(cg) = cur.comp_graph.as_ref() {
+                let comps = snap.comp_ids();
+                if !artifacts.reach(cg, &profile.mask).reachable(sid.map(|s| comps[s as usize]), comps[gid as usize]) {
+                    m.batch_not_found.fetch_add(1, Relaxed);
+                    return BatchLeg::default();
+                }
+            }
+            let (outcome, entry, _) = job.run_search(engine, &cancel, &pool, SearchStart::Fresh);
+            let res = &outcome.res;
+            let p = job.payload(res.found, &res.path, entry);
+            let reason = match res.status {
+                navpath_core::SearchStatus::BudgetExceeded => Some("budget_exceeded"),
+                navpath_core::SearchStatus::Cancelled => Some("cancelled"),
+                _ => None,
+            };
+            let outcome = if reason.is_some() { &m.batch_truncated } else if res.found { &m.batch_found } else { &m.batch_not_found };
+            outcome.fetch_add(1, Relaxed);
+            BatchLeg {
+                found: res.found,
+                cost: res.found.then(|| p.cost.map_or(res.cost, |c| c as f32)),
+                length_tiles: res.path.len(),
+                path: p.path,
+                reason,
+                error: None,
+                actions: p.actions,
+                geometry: p.geometry,
+            }
+        };
+        let next = AtomicUsize::new(0);
+        // Each worker serializes its own legs; the response only concatenates them.
+        let worker = |permit: tokio::sync::OwnedSemaphorePermit| {
+            let mut job = RouteJob {
+                cur: cur.clone(),
+                artifacts: Some(artifacts.clone()),
+                mask: profile.mask.clone(),
+                sid: 0,
+                gid: 0,
+                goals: None,
+                used_virtual_start: false,
+                seed: None,
+                quick_tele: profile.quick_tele,
+                portable_fairy: profile.portable_fairy,
+                return_geometry: req.options.return_geometry,
+                only_actions: req.options.only_actions,
+                surge: req.surge.clone(),
+                dive: req.dive.clone(),
+                escape: req.escape.clone(),
+                hop_model: req.hop_model,
+                virtual_start_from: None,
+                index_subpath: false,
+                danger: profile.danger(&cur),
+                gates: profile.gates.clone(),
+            };
+            let mut done: Vec<(usize, Vec<u8>)> = Vec::new();
+            while !cancel.load(Relaxed) {
+                let c = next.fetch_add(1, Relaxed);
+                let Some(legs) = req.legs.chunks(BATCH_CHUNK).nth(c) else { break };
+                let mut out = Vec::with_capacity(legs.len() * 3072);
+                for leg in legs {
+                    if !out.is_empty() {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut out, &solve(&mut job, leg)).expect("a leg serializes to memory");
+                }
+                done.push((c, out));
+            }
+            drop(permit);
+            done
+        };
+        let first = permits.pop().expect("one permit is always held");
+        let mut parts = std::thread::scope(|s| {
+            let others: Vec<_> = permits.drain(..).map(|p| s.spawn(|| worker(p))).collect();
+            let mut parts = worker(first);
+            for h in others {
+                parts.extend(h.join().expect("batch worker panicked"));
+            }
+            parts
+        });
+        m.batch_legs.fetch_add(req.legs.len() as u64, Relaxed);
+        parts.sort_unstable_by_key(|p| p.0);
+        let mut body = Vec::with_capacity(parts.iter().map(|p| p.1.len() + 1).sum::<usize>() + 64);
+        body.extend_from_slice(b"{\"legs\":[");
+        for (i, (_, part)) in parts.iter().enumerate() {
+            if i > 0 {
+                body.push(b',');
+            }
+            body.extend_from_slice(part);
+        }
+        body.extend_from_slice(format!("],\"duration_us\":{}}}", start.elapsed().as_micros()).as_bytes());
+        Ok(body)
+    });
+    let body = match tokio::time::timeout(route_deadline(), work).await {
+        Ok(Ok(body)) => body?,
+        Ok(Err(e)) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(_) => {
+            metrics.deadline_timeouts.fetch_add(1, Relaxed);
+            return Err((StatusCode::GATEWAY_TIMEOUT, "route deadline exceeded".into()));
+        }
+    };
+    use axum::response::IntoResponse;
+    Ok(([(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"))], body).into_response())
+}
+
 #[derive(Debug, Serialize)]
 pub struct ReloadResponse { pub reloaded: bool, pub snapshot_hash: Option<String>, pub loaded_at: u64 }
 
@@ -2876,7 +3273,7 @@ pub async fn reload(State(state): State<AppState>, Query(q): Query<ReloadQuery>)
                 }
             }
         }
-        let new_snap = navpath_core::Snapshot::open(&path).map_err(|e| e.to_string())?;
+        let new_snap = crate::open_snapshot(&path).map_err(|e| e.to_string())?;
         // Page the new mapping in BEFORE it is swapped live.
         let warm = crate::warm_snapshot(&new_snap);
         let new_hash = new_snap.tail_hash_hex();

@@ -28,6 +28,58 @@ pub trait SearchContexts {
     fn one(&mut self) -> &mut SearchContext;
     /// Forward and backward contexts for a bidirectional search.
     fn two(&mut self) -> (&mut SearchContext, &mut SearchContext);
+    /// How much of the search this call runs (see [`Slice`]).
+    fn slice(&self) -> Slice {
+        Slice::Whole
+    }
+}
+
+/// A search can run in two calls: a first slice that stops after a few pops, then the rest
+/// on the same contexts. The result is bit-identical to one uninterrupted call (see
+/// `EngineView::astar_resume`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slice {
+    Whole,
+    /// Stop after this many pops; `BudgetExceeded` then means "not finished yet", and no
+    /// retry runs. Only from [`first_slice`].
+    First(u32),
+    /// Continue what a `First` call left in the contexts.
+    Rest,
+}
+
+/// The first slice for searches started on a reactor thread, or None when slicing is off
+/// (`NAVPATH_INLINE_POPS=0`) or would not be smaller than the normal pop budget.
+pub fn first_slice(nodes: usize) -> Option<Slice> {
+    static POPS: OnceLock<u32> = OnceLock::new();
+    let pops = *POPS.get_or_init(|| {
+        std::env::var("NAVPATH_INLINE_POPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(INLINE_POPS_DEFAULT)
+    });
+    (pops > 0 && default_max_pops(nodes).is_none_or(|m| pops < m)).then_some(Slice::First(pops))
+}
+
+/// About 150 us of search; five of six recorded routes finish within it.
+const INLINE_POPS_DEFAULT: u32 = 512;
+
+/// The first attempt of a search, honouring the contexts' [`Slice`]: `Err` is an unfinished
+/// first slice.
+fn first_attempt(
+    seed: Option<u64>,
+    nodes: usize,
+    engine: &'static str,
+    ctxs: &mut dyn SearchContexts,
+    search: impl Fn(Option<u64>, Option<u32>, bool, &mut dyn SearchContexts) -> SearchResult,
+) -> Result<SearchResult, SearchOutcome> {
+    match ctxs.slice() {
+        Slice::Whole => Ok(search(seed, default_max_pops(nodes), false, ctxs)),
+        Slice::Rest => Ok(search(seed, default_max_pops(nodes), true, ctxs)),
+        Slice::First(pops) => {
+            let res = search(seed, Some(pops), false, ctxs);
+            if res.status != SearchStatus::BudgetExceeded {
+                return Ok(res);
+            }
+            Err(SearchOutcome { attempts_pops: [res.pops, 0, 0], retried: false, seed_dropped: false, engine, res })
+        }
+    }
 }
 
 impl SearchContexts for (SearchContext, SearchContext) {
@@ -292,6 +344,14 @@ fn landmark_heuristic(snap: &Snapshot) -> LandmarkHeuristic<'_> {
     LandmarkHeuristic::from_snapshot(snap)
 }
 
+/// [`RaceHint::blind`] alone, for a start on the graph: all [`RaceHint::worth_racing`]
+/// reads when the unidirectional engine runs first, without scoring every landing.
+pub fn start_blind(snapshot: &Snapshot, start: u32, goal: u32) -> bool {
+    let lm = landmark_heuristic(snapshot);
+    let active = lm.select_active(start, goal, active_landmarks());
+    lm.h_active(start, &active) <= 0.0
+}
+
 /// [`RaceHint`] for one request: one landmark selection plus ~125 forward heuristic
 /// rows (the start and every eligible global landing) — microseconds.
 pub fn race_hint(snapshot: &Snapshot, artifacts: &ProfileArtifacts, start: Option<u32>, goal: u32) -> RaceHint {
@@ -535,6 +595,9 @@ pub struct ProfileReach {
     ring_bits: Vec<u64>,
     /// Components eligible global teleports land in (origin seeds), deduplicated.
     globals: Vec<u16>,
+    /// Everything reachable from `globals`, as a bitset: any start reaches at least this,
+    /// so most requests are answered by one bit.
+    from_globals: Vec<u64>,
 }
 
 impl ProfileReach {
@@ -597,7 +660,9 @@ impl ProfileReach {
         for &c in &rings {
             ring_bits[c as usize / 64] |= 1u64 << (c % 64);
         }
-        ProfileReach { n, offsets, succ, rings, ring_bits, globals }
+        let mut reach = ProfileReach { n, offsets, succ, rings, ring_bits, globals, from_globals: Vec::new() };
+        reach.from_globals = reach.closure(None);
+        reach
     }
 
     /// Exact reachability of `goal_comp` from `start_comp` (None = virtual start: the
@@ -610,6 +675,9 @@ impl ProfileReach {
             // No edge, ring or global touches this component: only a start already
             // inside it reaches it.
             return start_comp == Some(goal_comp);
+        }
+        if start_comp == Some(goal_comp) || self.from_globals.get(g / 64).is_some_and(|w| w & (1u64 << (g % 64)) != 0) {
+            return true;
         }
         // A few hundred components: a stack-sized bitset covers the common case.
         let words = self.n.div_ceil(64);
@@ -660,6 +728,24 @@ impl ProfileReach {
     /// [`ProfileReach::reachable`]), as a predicate — one closure for a route to an area
     /// instead of one per goal component.
     pub fn reachable_comps(&self, start_comp: Option<u16>) -> impl Fn(u16) -> bool + '_ {
+        let seen = self.closure(start_comp);
+        // A component no edge, ring or global touches is reached only by a start inside it.
+        move |c: u16| {
+            if (c as usize) < self.n {
+                seen[c as usize / 64] & (1u64 << (c % 64)) != 0
+            } else {
+                start_comp == Some(c)
+            }
+        }
+    }
+
+    fn closure(&self, start_comp: Option<u16>) -> Vec<u64> {
+        // Starting inside what the globals reach adds nothing to it.
+        if start_comp.is_none_or(|c| self.from_globals.get(c as usize / 64).is_some_and(|w| w & (1u64 << (c % 64)) != 0))
+            && !self.from_globals.is_empty()
+        {
+            return self.from_globals.clone();
+        }
         let mut seen = vec![0u64; self.n.div_ceil(64)];
         let mut stack: Vec<u16> = Vec::with_capacity(32);
         let visit = |c: u16, seen: &mut [u64], stack: &mut Vec<u16>| {
@@ -690,14 +776,7 @@ impl ProfileReach {
                 visit(d, &mut seen, &mut stack);
             }
         }
-        // A component no edge, ring or global touches is reached only by a start inside it.
-        move |c: u16| {
-            if (c as usize) < self.n {
-                seen[c as usize / 64] & (1u64 << (c % 64)) != 0
-            } else {
-                start_comp == Some(c)
-            }
-        }
+        seen
     }
 }
 
@@ -751,6 +830,8 @@ pub struct ProfileArtifacts {
     /// Eligible global teleports (quick-tele effective costs), sorted by (dst, w). With
     /// the portable fairy ring this also holds one origin hop per eligible ring.
     pub eligible_globals: Vec<(u32, f32)>,
+    /// The same list, cheapest first (see `ExtraEdges::global_by_cost`).
+    pub globals_by_cost: Vec<(u32, f32)>,
     /// The profile carries the portable fairy ring (`hasPortableFairyRing`).
     pub portable_fairy: bool,
     /// Eligible fairy ring source nodes, sorted + deduped.
@@ -857,11 +938,14 @@ pub fn build_profile_artifacts(
         }
     }
     sort_extra_edges(&mut eligible_globals);
+    let mut globals_by_cost = eligible_globals.clone();
+    globals_by_cost.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
 
     ProfileArtifacts {
         macro_filter: neighbors.macro_filter(mask, quick_tele),
         macro_filter_rev: neighbors_rev.map(|rev| rev.macro_filter(mask, quick_tele)),
         eligible_globals,
+        globals_by_cost,
         portable_fairy,
         fairy_sources,
         fairy_dests,
@@ -877,6 +961,8 @@ fn wire_anchored<'a>(view: &mut EngineView<'a>, artifacts: &'a ProfileArtifacts)
     view.extra.anchored_sources = std::borrow::Cow::Borrowed(a.sources.as_slice());
     view.extra.anchored_offsets = std::borrow::Cow::Borrowed(a.offsets.as_slice());
     view.extra.anchored_dests = std::borrow::Cow::Borrowed(a.dests.as_slice());
+    view.extra.anchored_boxes = std::borrow::Cow::Borrowed(a.boxes.as_slice());
+    view.extra.anchored_landings = std::borrow::Cow::Borrowed(a.landings.as_slice());
 }
 
 /// `kind_first` code of a spell-first global teleport (see [`kind_code`]).
@@ -923,11 +1009,9 @@ pub struct MacroEdgeInfo {
 enum MacroMeta {
     /// No metadata bytes, or bytes that do not parse: the payload shows `{}`.
     Empty,
-    Parsed(JsonValue),
-    /// The synthetic global-teleport carrier (src = dst = 0): its ~113 KB document is
-    /// already held per teleport in [`GlobalTeleport::meta`], so it is re-parsed on
-    /// demand rather than kept twice (a path never contains the 0 -> 0 self-loop).
-    Carrier,
+    /// Parsed when an action first needs it, then kept: all of them together take 30 MB,
+    /// and most are never used.
+    InSnapshot(std::sync::OnceLock<Box<JsonValue>>),
 }
 
 /// Macro edges by (src, dst), plus the per-edge decoded metadata (see
@@ -958,12 +1042,12 @@ impl MacroLookup {
     /// unparseable). Owned because the payload builder mutates it per action.
     pub fn meta_value(&self, snap: &Snapshot, idx: usize) -> JsonValue {
         match self.edges.get(idx).map(|e| &e.meta) {
-            Some(MacroMeta::Parsed(v)) => v.clone(),
-            Some(MacroMeta::Carrier) | None => snap
-                .macro_meta_at(idx)
-                .and_then(|b| serde_json::from_slice(b).ok())
-                .unwrap_or_else(|| serde_json::json!({})),
-            Some(MacroMeta::Empty) => serde_json::json!({}),
+            Some(MacroMeta::InSnapshot(parsed)) => (**parsed.get_or_init(|| {
+                let doc = snap.macro_meta_at(idx).and_then(|b| serde_json::from_slice(b).ok());
+                Box::new(doc.unwrap_or_else(|| serde_json::json!({})))
+            }))
+            .clone(),
+            Some(MacroMeta::Empty) | None => serde_json::json!({}),
         }
     }
 }
@@ -1041,11 +1125,11 @@ pub fn build_neighbor_provider(snapshot: &Snapshot) -> (NeighborProvider, Neighb
                     // but the payload decodes its top-level list like any other edge.
                     let mut uncounted = 0;
                     info.reqs = decode_reqs(&val, &id_to_idx, &mut uncounted).into_boxed_slice();
-                    info.meta = MacroMeta::Carrier;
+                    info.meta = MacroMeta::InSnapshot(Default::default());
                 } else {
                     reqs = decode_reqs(&val, &id_to_idx, &mut missing_req_ids);
                     info.reqs = reqs.clone().into_boxed_slice();
-                    info.meta = MacroMeta::Parsed(val);
+                    info.meta = MacroMeta::InSnapshot(Default::default());
                 }
             }
         }
@@ -1252,6 +1336,7 @@ fn route_on_graph(
     // fairy sources/dests, and the folded macro filters — all pre-sorted exactly as the
     // engine expects (see build_profile_artifacts).
     view.extra.global = std::borrow::Cow::Borrowed(artifacts.eligible_globals.as_slice());
+    view.extra.global_by_cost = std::borrow::Cow::Borrowed(artifacts.globals_by_cost.as_slice());
     view.extra.fairy_sources = std::borrow::Cow::Borrowed(artifacts.fairy_sources.as_slice());
     view.extra.fairy_dests = std::borrow::Cow::Borrowed(artifacts.fairy_dests.as_slice());
     wire_anchored(&mut view, artifacts);
@@ -1320,8 +1405,11 @@ fn route_on_graph(
         if resume { view.astar_resume(params, ctxs.one()) } else { view.astar(params, ctxs.one()) }
     };
 
-    let res = search(seed, default_max_pops(nodes), false, ctxs);
-    let engine_name = if bidir.is_some() { "bidir" } else if view.jps && view.canonical.is_some() && !view.extra.has_anchored() { "jps" } else { "uni" };
+    let engine_name = if bidir.is_some() { "bidir" } else if view.jps && view.canonical.as_deref().is_some_and(|cg| view.jps_usable(cg)) { "jps" } else { "uni" };
+    let res = match first_attempt(seed, nodes, engine_name, ctxs, &search) {
+        Ok(res) => res,
+        Err(unfinished) => return unfinished,
+    };
     retry_ladder(res, seed, cancel, nodes, engine_name, |s, m, r| search(s, m, r, ctxs))
 }
 
@@ -1471,8 +1559,11 @@ fn route_virtual_start(
         }
     };
 
-    let res = search(seed, default_max_pops(nodes), false, ctxs);
-    let engine_name = if bidir.is_some() { "bidir" } else if view.jps && view.canonical.is_some() && !view.extra.has_anchored() { "jps" } else { "uni" };
+    let engine_name = if bidir.is_some() { "bidir" } else if view.jps && view.canonical.as_deref().is_some_and(|cg| view.jps_usable(cg)) { "jps" } else { "uni" };
+    let res = match first_attempt(seed, nodes, engine_name, ctxs, &search) {
+        Ok(res) => res,
+        Err(unfinished) => return (unfinished, None),
+    };
     let outcome = retry_ladder(res, seed, cancel, nodes, engine_name, |s, m, r| search(s, m, r, ctxs));
 
     let entry = if outcome.res.found { outcome.res.path.first().copied() } else { None };
@@ -1524,6 +1615,7 @@ pub fn run_penalized_route(
     };
     if start.is_some() {
         view.extra.global = std::borrow::Cow::Borrowed(eligible_globals);
+        view.extra.global_by_cost = std::borrow::Cow::Borrowed(artifacts.globals_by_cost.as_slice());
     }
     view.extra.fairy_sources = std::borrow::Cow::Borrowed(artifacts.fairy_sources.as_slice());
     view.extra.fairy_dests = std::borrow::Cow::Borrowed(artifacts.fairy_dests.as_slice());
@@ -1570,6 +1662,53 @@ mod tests {
 
     fn mask_of(bits: &[bool]) -> EligibilityMask {
         EligibilityMask { satisfied: bits.to_vec() }
+    }
+
+    /// The per-profile shortcut and the per-request search agree with a plain fixpoint.
+    #[test]
+    fn reach_matches_a_fixpoint_on_random_graphs() {
+        let mut rng = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = |m: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % m
+        };
+        for _ in 0..300 {
+            let n = 2 + next(150) as usize;
+            let mut comps = |max: u64| -> Vec<u16> { (0..next(max)).map(|_| next(n as u64) as u16).collect() };
+            let (from, to, fairy, globals) = (comps(120), comps(120), comps(5), comps(4));
+            let edges: Vec<(u16, u16)> = from.into_iter().zip(to).collect();
+            let cg = ComponentGraph {
+                components: n,
+                macro_edges: edges.iter().map(|&(a, b)| (a, b, Vec::new())).collect(),
+                fairy: fairy.iter().map(|&c| (c, Vec::new())).collect(),
+                globals: globals.iter().map(|&c| (c, Vec::new())).collect(),
+            };
+            let reach = ProfileReach::build(&cg, &mask_of(&[]));
+            for start in (0..n as u16).map(Some).chain([None]) {
+                let mut seen = vec![false; n];
+                for &c in globals.iter().chain(start.iter()) {
+                    seen[c as usize] = true;
+                }
+                loop {
+                    let before = seen.clone();
+                    for &(a, b) in &edges {
+                        seen[b as usize] |= seen[a as usize];
+                    }
+                    if fairy.iter().any(|&c| seen[c as usize]) {
+                        fairy.iter().for_each(|&c| seen[c as usize] = true);
+                    }
+                    if seen == before {
+                        break;
+                    }
+                }
+                let set = reach.reachable_comps(start);
+                for c in 0..n as u16 {
+                    assert_eq!((reach.reachable(start, c), set(c)), (seen[c as usize], seen[c as usize]), "{start:?} -> {c}");
+                }
+            }
+        }
     }
 
     #[test]

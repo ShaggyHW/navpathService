@@ -18,7 +18,7 @@
 //! values do not depend on heap tie-breaking, CSR edge order, or which heap is used:
 //! the radix heap below produces the same f32 bits as the old `BinaryHeap` runs.
 
-use navpath_core::snapshot::{walk_diagonal_ms, WALK_CARDINAL_MS};
+use crate::snapshot::{walk_diagonal_ms, WALK_CARDINAL_MS};
 
 /// Search direction over the table graph. The walk part is symmetric (the builder
 /// bails before this stage otherwise) with direction-determined weights, so the reverse

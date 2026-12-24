@@ -271,14 +271,19 @@ pub fn subpath_insert(cache: &SubpathCache, key: ProfileKey, rec: Arc<PathRecord
 /// eligible globals, eligible fairy sources/dests) — pure functions of
 /// (snapshot, mask bits, quick_tele) that were previously rebuilt on every
 /// cache-missing request. Touched once per request, hence a plain Mutex.
-pub type ProfileCache = Mutex<lru::LruCache<ProfileKey, Arc<engine_adapter::ProfileArtifacts>>>;
+pub struct ProfileCache {
+    pub artifacts: Mutex<lru::LruCache<ProfileKey, Arc<engine_adapter::ProfileArtifacts>>>,
+    /// Profiles resolved from their exact request bytes, most recent first.
+    pub resolved: Mutex<Vec<Arc<routes::ResolvedProfile>>>,
+}
 
 /// Fixed 32 entries: production traffic concentrates on a handful of profiles, and one
 /// entry is a few KB (two 959-slot filters + the eligible-edge vecs).
 pub fn new_profile_cache() -> Arc<ProfileCache> {
-    Arc::new(Mutex::new(lru::LruCache::new(
-        NonZeroUsize::new(32).expect("32 is non-zero"),
-    )))
+    Arc::new(ProfileCache {
+        artifacts: Mutex::new(lru::LruCache::new(NonZeroUsize::new(32).expect("32 is non-zero"))),
+        resolved: Mutex::new(Vec::new()),
+    })
 }
 
 /// Requirement id -> tag index from the snapshot's 4-word `req_tags` records.
@@ -372,6 +377,8 @@ impl SnapshotState {
             });
         let comp_graph = engine_adapter::build_component_graph(snap, &globals, &fairy_rings, &macro_lookup);
         let danger = Arc::new(danger::DangerAreas::load(snap, &path));
+        release_free_memory();
+        heap_huge_pages(false);
         SnapshotState {
             path,
             snapshot: Some(Arc::new(snapshot)),
@@ -548,8 +555,7 @@ pub fn spawn_keep_warm(current: Arc<ArcSwap<SnapshotState>>, interval: std::time
 ///
 /// A lease ([`PooledContexts`]) takes a context from the pool only when the search
 /// asks for it: unidirectional, JPS and virtual-start searches use one, bidirectional
-/// searches two. Pooling pairs used to pin the idle half of every unidirectional
-/// checkout (~19 MB each at 1.1M nodes) and drained the pre-warmed pool twice as fast.
+/// searches two. Pooling pairs would drain the pre-warmed pool twice as fast.
 pub struct ContextPool {
     stack: Mutex<Vec<SearchContext>>,
     /// Contexts handed out that the pool could not supply (allocated, and page-faulted,
@@ -564,16 +570,12 @@ impl ContextPool {
         Arc::new(ContextPool { stack: Mutex::new(Vec::new()), fresh: AtomicU64::new(0) })
     }
 
-    /// Pre-allocate and page in `contexts` search contexts for `nodes` nodes so no
-    /// request pays the ~19 MB first-touch fault storm per context
-    /// (docs/route_latency_improvements_2026-09-17.md §2.2). A bidirectional search
+    /// Pre-allocate `contexts` search contexts for `nodes` nodes. A bidirectional search
     /// uses two, anything else one.
     pub fn prewarm(&self, contexts: usize, nodes: usize) {
         let mut warmed = Vec::with_capacity(contexts);
         for _ in 0..contexts {
-            let mut ctx = SearchContext::new(nodes);
-            ctx.prefault();
-            warmed.push(ctx);
+            warmed.push(SearchContext::new(nodes));
         }
         if let Ok(mut s) = self.stack.lock() {
             s.extend(warmed);
@@ -583,7 +585,7 @@ impl ContextPool {
     /// A lease that checks contexts out on first use and returns them to the pool when
     /// dropped.
     pub fn checkout(self: &Arc<Self>) -> PooledContexts {
-        PooledContexts { pool: self.clone(), fwd: None, bwd: None }
+        PooledContexts { pool: self.clone(), fwd: None, bwd: None, slice: engine_adapter::Slice::Whole }
     }
 
     /// Contexts currently idle in the pool.
@@ -611,9 +613,15 @@ pub struct PooledContexts {
     pool: Arc<ContextPool>,
     fwd: Option<SearchContext>,
     bwd: Option<SearchContext>,
+    /// How much of the search the next call runs.
+    pub slice: engine_adapter::Slice,
 }
 
 impl SearchContexts for PooledContexts {
+    fn slice(&self) -> engine_adapter::Slice {
+        self.slice
+    }
+
     fn one(&mut self) -> &mut SearchContext {
         let pool = &self.pool;
         self.fwd.get_or_insert_with(|| pool.take())
@@ -629,9 +637,12 @@ impl SearchContexts for PooledContexts {
 
 impl Drop for PooledContexts {
     fn drop(&mut self) {
-        let (fwd, bwd) = (self.fwd.take(), self.bwd.take());
+        let (mut fwd, mut bwd) = (self.fwd.take(), self.bwd.take());
         if fwd.is_none() && bwd.is_none() {
             return;
+        }
+        for ctx in fwd.iter_mut().chain(bwd.iter_mut()) {
+            ctx.trim();
         }
         if let Ok(mut s) = self.pool.stack.lock() {
             s.extend(fwd);
@@ -725,6 +736,8 @@ pub struct Metrics {
     pub race_gated: AtomicU64,
     /// ... the primary finished inside the hedge delay (`NAVPATH_RACE_HEDGE_MS`) ...
     pub race_hedge_skipped: AtomicU64,
+    /// Searches that finished on the reactor thread they arrived on (`/route`, `/route_area`).
+    pub inline_searches: AtomicU64,
     /// ... or no permit could be spared for the hedge (admission reserve, T3.1).
     pub race_hedge_denied: AtomicU64,
     /// log2 histogram of heap pops per fresh search (bucket i>0 covers [2^(i-1), 2^i)).
@@ -745,6 +758,13 @@ pub struct Metrics {
     pub area_found: AtomicU64,
     pub area_not_found: AtomicU64,
     pub area_truncated: AtomicU64,
+    /// `/route_batch`: requests, and their legs by outcome (`error` = tile not on the map).
+    pub batch_requests: AtomicU64,
+    pub batch_legs: AtomicU64,
+    pub batch_found: AtomicU64,
+    pub batch_not_found: AtomicU64,
+    pub batch_truncated: AtomicU64,
+    pub batch_errors: AtomicU64,
 }
 
 impl Metrics {
@@ -811,6 +831,7 @@ impl Metrics {
             "race_wins_bidir": c(&self.race_wins_bidir),
             "race_gated": c(&self.race_gated),
             "race_hedge_skipped": c(&self.race_hedge_skipped),
+            "inline_searches": c(&self.inline_searches),
             "race_hedge_denied": c(&self.race_hedge_denied),
             "pops_log2": hist(&self.pops_log2),
             "search_ms_log2": hist(&self.search_ms_log2),
@@ -822,6 +843,14 @@ impl Metrics {
                 "found": c(&self.area_found),
                 "not_found": c(&self.area_not_found),
                 "truncated": c(&self.area_truncated),
+            },
+            "batch": {
+                "requests": c(&self.batch_requests),
+                "legs": c(&self.batch_legs),
+                "found": c(&self.batch_found),
+                "not_found": c(&self.batch_not_found),
+                "truncated": c(&self.batch_truncated),
+                "errors": c(&self.batch_errors),
             },
         })
     }
@@ -849,8 +878,17 @@ pub fn read_tail_hash_hex(path: &PathBuf) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    if len < 32 { return None; }
-    let _ = f.seek(SeekFrom::Start(len.saturating_sub(32))) .ok()?;
+    if len < 64 { return None; }
+    // A compact file keeps the hash of the image it expands to in its header; a full
+    // image ends with its own.
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).ok()?;
+    let at = if magic == navpath_core::snapshot::COMPACT_MAGIC {
+        navpath_core::snapshot::compact::HASH_OFFSET
+    } else {
+        len - 32
+    };
+    f.seek(SeekFrom::Start(at)).ok()?;
     let mut buf = [0u8; 32];
     let _ = f.read_exact(&mut buf).ok()?;
     let mut hex = String::with_capacity(64);
@@ -861,12 +899,89 @@ pub fn read_tail_hash_hex(path: &PathBuf) -> Option<String> {
     Some(hex)
 }
 
+/// Open a snapshot and hand the memory its expansion needed back to the system.
+pub fn open_snapshot(path: &std::path::Path) -> Result<navpath_core::Snapshot, navpath_core::snapshot::SnapshotError> {
+    let snap = {
+        let _purge = PurgeAtOnce::start();
+        heap_huge_pages(true);
+        navpath_core::Snapshot::open(path)?
+    };
+    release_free_memory();
+    let t = std::time::Instant::now();
+    let huge_bytes = snap.collapse_huge();
+    tracing::info!(huge_bytes, ms = t.elapsed().as_millis() as u64, "snapshot image on huge pages");
+    Ok(snap)
+}
+
+/// While alive, the allocator returns freed memory at once instead of after a delay:
+/// expanding a snapshot frees hundreds of MB between its stages, and the delay stacked
+/// them up (960 MB at the peak instead of 640).
+struct PurgeAtOnce(std::ffi::c_long);
+
+/// `mi_option_purge_delay` in mimalloc's `mi_option_t` (v2 and v3).
+const PURGE_DELAY: std::ffi::c_int = 15;
+
+extern "C" {
+    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+
+impl PurgeAtOnce {
+    fn start() -> Self {
+        // SAFETY: mimalloc's public option accessors, with a valid option.
+        unsafe {
+            let before = mi_option_get(PURGE_DELAY);
+            mi_option_set(PURGE_DELAY, 0);
+            PurgeAtOnce(before)
+        }
+    }
+}
+
+impl Drop for PurgeAtOnce {
+    fn drop(&mut self) {
+        // SAFETY: as in `start`.
+        unsafe { mi_option_set(PURGE_DELAY, self.0) };
+    }
+}
+
+/// Whether the allocator's memory may get new huge pages. On while loading, for the large
+/// tables; off while serving: requests allocate a little on every thread, and backing each
+/// bit with 2 MB took 130 MB under parallel load. Pages already huge stay so. Without
+/// named mappings (`CONFIG_ANON_VMA_NAME`) nothing is found and nothing changes.
+fn heap_huge_pages(on: bool) {
+    #[cfg(target_os = "linux")]
+    for line in std::fs::read_to_string("/proc/self/maps").unwrap_or_default().lines() {
+        let Some(range) = line.strip_suffix("[anon:mimalloc]").and_then(|l| l.split(' ').next()) else { continue };
+        let Some((start, end)) = range.split_once('-') else { continue };
+        let (Ok(start), Ok(end)) = (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16)) else { continue };
+        // SAFETY: a mapping of this process; the advice only affects how later faults are
+        // backed. Should it be unmapped meanwhile, the call fails.
+        unsafe { libc::madvise(start as *mut libc::c_void, end - start, if on { libc::MADV_HUGEPAGE } else { libc::MADV_NOHUGEPAGE }) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = on;
+}
+
+/// Return freed memory to the system. Loading needs several times what it leaves behind,
+/// and the allocator would otherwise keep it for the process lifetime.
+pub fn release_free_memory() {
+    use mimalloc as _; // links the allocator that defines it
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: mimalloc's public `void mi_collect(bool force)`, which has no preconditions:
+    // it frees unused memory of the calling thread and the shared arenas.
+    unsafe { mi_collect(true) };
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(routes::health))
         .route("/healthz", get(routes::health))
         .route("/route", post(routes::route))
         .route("/route_area", post(routes::route_area))
+        .route("/route_batch", post(routes::route_batch))
+        .route("/profile", post(routes::register_profile))
         .route("/tile/exists", get(routes::tile_exists))
         .route("/reachable", get(routes::reachable))
         .route("/admin/reload", post(routes::reload))

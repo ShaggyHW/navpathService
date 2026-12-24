@@ -217,6 +217,9 @@ fn record(args: &[String]) {
     view.lm = lm_of();
     view.extra.global_rev_base = Some(&rev_base);
     view.extra.global = globals.clone().into();
+    let mut by_cost = globals.clone();
+    by_cost.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    view.extra.global_by_cost = by_cost.into();
     let mut sources: Vec<u32> = snap.fairy_nodes().to_vec();
     sources.sort_unstable();
     sources.dedup();
@@ -252,9 +255,6 @@ fn record(args: &[String]) {
     let mut ctx = SearchContext::new(nodes);
     let mut cf = SearchContext::new(nodes);
     let mut cb = SearchContext::new(nodes);
-    ctx.prefault();
-    cf.prefault();
-    cb.prefault();
 
     let mut rows: Vec<Row> = Vec::new();
     let t_all = Instant::now();

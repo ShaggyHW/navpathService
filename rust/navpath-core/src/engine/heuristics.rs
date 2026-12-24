@@ -1,3 +1,4 @@
+use crate::snapshot::alt_blocks::{BlockAlt, Decoder};
 use crate::snapshot::alt_pack::{PackedAlt, Unknown};
 use crate::snapshot::{Snapshot, ALT_QUANTUM_MS, ALT_SATURATED, ALT_UNREACHABLE};
 
@@ -44,18 +45,21 @@ pub fn alt_one_sided() -> bool {
 /// [`ALT_UNREACHABLE`] marks unreachable pairs, [`ALT_SATURATED`] distances past the
 /// quantized range.
 ///
-/// The table is either the plain u16 layout (`tab`) or the clustered u8 encoding
-/// (`packed`, see [`crate::snapshot::alt_pack`]); exactly one is populated.
+/// The table is the plain u16 layout (`tab`), the clustered u8 encoding (`packed`, see
+/// [`crate::snapshot::alt_pack`]) or the exact block encoding (`blocks`, see
+/// [`crate::snapshot::alt_blocks`]); exactly one is populated.
 pub struct LandmarkHeuristic<'a> {
     pub nodes: usize,
     pub landmarks: usize,
-    /// Plain interleaved table (empty when `packed` is set).
+    /// Plain interleaved table (empty when `packed` or `blocks` is set).
     pub tab: &'a [u16],
     /// Quantum (ms) the table was built with — from the snapshot header, NOT the
     /// compiled constant (a stale binary must still read new snapshots correctly).
     pub quantum: f32,
     /// Clustered u8 table (None for the plain layout).
     pub packed: Option<PackedAlt<'a>>,
+    /// Exact block table.
+    pub blocks: Option<BlockAlt<'a>>,
 }
 
 /// Largest supported landmark count (row decode buffers live on the stack).
@@ -260,6 +264,38 @@ unsafe fn h_full_row_avx512(row: &[u16], c: &[u16], valid_odd: &[u32], fwd_inf_e
     ((best as i64 - 1).max(0) as f32) * quantum
 }
 
+/// [`h_full_row_avx512`] over a block-table row.
+///
+/// # Safety
+/// As [`h_full_row_avx512`]; `row` was made for the
+/// landmark count `full` was built for.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx2,sse4.1")]
+unsafe fn h_full_row_avx512_blocks(row: &Decoder, full: &FullRowOperands, quantum: f32) -> f32 {
+    use core::arch::x86_64::*;
+    const ODD: u32 = 0xAAAA_AAAA;
+    let ones = _mm512_set1_epi16(-1i16);
+    let mut acc = _mm512_setzero_si512();
+    let mut inf: u32 = 0;
+    for k in 0..full.c.len() / 32 {
+        let r = row.lanes(k);
+        let cv = _mm512_loadu_si512(full.c.as_ptr().add(32 * k) as *const _);
+        let fwd = _mm512_subs_epu16(cv, r);
+        let bwd = _mm512_subs_epu16(r, cv);
+        acc = _mm512_max_epu16(acc, _mm512_mask_blend_epi16(ODD, fwd, bwd));
+        let unreach = _mm512_cmpeq_epu16_mask(r, ones);
+        inf |= (unreach & *full.valid_odd.get_unchecked(k)) | (!unreach & *full.fwd_inf_even.get_unchecked(k));
+    }
+    if inf != 0 {
+        return f32::INFINITY;
+    }
+    let m256 = _mm256_max_epu16(_mm512_extracti64x4_epi64(acc, 0), _mm512_extracti64x4_epi64(acc, 1));
+    let m128 = _mm_max_epu16(_mm256_extracti128_si256(m256, 0), _mm256_extracti128_si256(m256, 1));
+    let inv = _mm_xor_si128(m128, _mm_set1_epi16(-1i16));
+    let best = 0xFFFFu32 - (_mm_extract_epi16(_mm_minpos_epu16(inv), 0) as u32);
+    ((best as i64 - 1).max(0) as f32) * quantum
+}
+
 /// [`h_full_row_avx512`] over a packed row: each 32-lane chunk is decoded in registers
 /// (`base + zext(off)`, then the three special codes substituted by mask moves: UNKNOWN
 /// by the forward-node values of [`Unknown::FWD_NODE`], SAT and UNREACH by their u16
@@ -324,7 +360,7 @@ unsafe fn h_full_row_avx512_packed(
 impl<'a> LandmarkHeuristic<'a> {
     pub fn new(nodes: usize, landmarks: usize, tab: &'a [u16], quantum: f32) -> Self {
         assert!(landmarks <= MAX_LANDMARKS, "at most {MAX_LANDMARKS} landmarks are supported");
-        LandmarkHeuristic { nodes, landmarks, tab, quantum, packed: None }
+        LandmarkHeuristic { nodes, landmarks, tab, quantum, packed: None, blocks: None }
     }
 
     /// A heuristic over a clustered u8 table (`data` = [`crate::snapshot::alt_pack`]
@@ -334,24 +370,32 @@ impl<'a> LandmarkHeuristic<'a> {
     pub fn new_packed(nodes: usize, landmarks: usize, section: &'a [u8], quantum: f32) -> Self {
         assert!(landmarks <= MAX_LANDMARKS, "at most {MAX_LANDMARKS} landmarks are supported");
         let packed = PackedAlt::from_section(section, nodes, landmarks);
-        LandmarkHeuristic { nodes, landmarks, tab: &[], quantum, packed: Some(packed) }
+        LandmarkHeuristic { nodes, landmarks, tab: &[], quantum, packed: Some(packed), blocks: None }
     }
 
-    /// The snapshot's ALT table (plain or packed) with the quantum stamped in its header.
+    /// A heuristic over an [`crate::snapshot::alt_blocks`] section.
+    pub fn new_blocks(nodes: usize, landmarks: usize, section: &'a [u8], quantum: f32) -> Self {
+        assert!(landmarks <= MAX_LANDMARKS, "at most {MAX_LANDMARKS} landmarks are supported");
+        let blocks = BlockAlt::from_section(section, nodes, landmarks);
+        LandmarkHeuristic { nodes, landmarks, tab: &[], quantum, packed: None, blocks: Some(blocks) }
+    }
+
+    /// The snapshot's ALT table (whichever encoding) with the quantum stamped in its header.
     pub fn from_snapshot(s: &'a Snapshot) -> Self {
         let nodes = s.counts().nodes as usize;
         let landmarks = s.counts().landmarks as usize;
         let quantum = s.manifest().alt_quantum_ms;
-        match s.lm_packed() {
-            Some(data) => Self::new_packed(nodes, landmarks, data, quantum),
-            None => Self::new(nodes, landmarks, s.lm_tab(), quantum),
+        match (s.lm_packed(), s.lm_blocks()) {
+            (Some(data), _) => Self::new_packed(nodes, landmarks, data, quantum),
+            (_, Some(data)) => Self::new_blocks(nodes, landmarks, data, quantum),
+            _ => Self::new(nodes, landmarks, s.lm_tab(), quantum),
         }
     }
 
     /// Whether the table holds any data.
     #[inline]
     fn has_table(&self) -> bool {
-        self.landmarks > 0 && self.nodes > 0 && (self.packed.is_some() || !self.tab.is_empty())
+        self.landmarks > 0 && self.nodes > 0 && (self.packed.is_some() || self.blocks.is_some() || !self.tab.is_empty())
     }
 
     /// Node `u`'s EXACT row as plain u16 lanes (per-query use: goal, start, anchors):
@@ -360,6 +404,20 @@ impl<'a> LandmarkHeuristic<'a> {
     #[inline]
     fn row_exact<'b>(&'b self, u: u32, buf: &'b mut [u16; 2 * MAX_LANDMARKS]) -> &'b [u16] {
         let stride = 2 * self.landmarks;
+        if let Some(b) = &self.blocks {
+            #[cfg(target_arch = "x86_64")]
+            if stride.is_multiple_of(32) && avx512_full_row() {
+                let row = Decoder::new(b.parts(u as usize), self.landmarks);
+                for (k, out) in buf[..stride].chunks_exact_mut(32).enumerate() {
+                    // SAFETY: features checked, the landmark count is a multiple of 16,
+                    // and `out` holds the 32 lanes written.
+                    unsafe { row.store(k, out.as_mut_ptr()) };
+                }
+                return &buf[..stride];
+            }
+            b.decode_row(u as usize, &mut buf[..stride]);
+            return &buf[..stride];
+        }
         match &self.packed {
             None => {
                 let ub = u as usize * stride;
@@ -380,6 +438,13 @@ impl<'a> LandmarkHeuristic<'a> {
         unsafe {
             use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             let stride = 2 * self.landmarks;
+            if let Some(b) = &self.blocks {
+                // At most two lines for all but a few rows; both ends cover them.
+                let (row, bytes) = b.row_span(u as usize);
+                _mm_prefetch(row as *const i8, _MM_HINT_T0);
+                _mm_prefetch(row.wrapping_add(bytes - 1) as *const i8, _MM_HINT_T0);
+                return;
+            }
             let (ptr, bytes) = match &self.packed {
                 None => ((self.tab.as_ptr() as *const u8).wrapping_add(u as usize * stride * 2), stride * 2),
                 Some(p) => {
@@ -579,6 +644,9 @@ impl<'a> LandmarkHeuristic<'a> {
         if let Some(p) = &self.packed {
             return self.h_active_packed(p, u, active);
         }
+        if let Some(b) = &self.blocks {
+            return self.h_active_blocks(b, u, active);
+        }
         match active.mode {
             FwdMode::Empty => 0.0,
             FwdMode::Avx512 => {
@@ -636,6 +704,32 @@ impl<'a> LandmarkHeuristic<'a> {
                 let mut buf = [0u16; 2 * MAX_LANDMARKS];
                 let row = &mut buf[..stride];
                 p.decode_row(u as usize, Unknown::FWD_NODE, row);
+                if active.mode == FwdMode::Portable {
+                    h_full_row_portable(row, active.full.as_ref().unwrap(), self.quantum)
+                } else {
+                    self.h_scalar(row, active)
+                }
+            }
+        }
+    }
+
+    /// [`LandmarkHeuristic::h_active`] over the block table; bit-identical to the plain
+    /// table's.
+    #[inline]
+    fn h_active_blocks(&self, b: &BlockAlt, u: u32, active: &ActiveLandmarks) -> f32 {
+        match active.mode {
+            FwdMode::Empty => 0.0,
+            #[cfg(target_arch = "x86_64")]
+            FwdMode::Avx512 => {
+                let full = active.full.as_ref().unwrap();
+                // SAFETY: as for the plain kernel; `parts` sizes `base` and `row` to the
+                // class and landmark count.
+                unsafe { h_full_row_avx512_blocks(&Decoder::new(b.parts(u as usize), b.landmarks()), full, self.quantum) }
+            }
+            _ => {
+                let mut buf = [0u16; 2 * MAX_LANDMARKS];
+                let row = &mut buf[..2 * active.landmarks];
+                b.decode_row(u as usize, row);
                 if active.mode == FwdMode::Portable {
                     h_full_row_portable(row, active.full.as_ref().unwrap(), self.quantum)
                 } else {
@@ -816,6 +910,38 @@ unsafe fn h_rev_full_row_avx512(row: &[u16], f: &RevFullRow, quantum: f32) -> f3
     }
     let best = _mm512_reduce_max_ps(acc);
     (best - quantum).max(0.0)
+}
+
+/// [`h_rev_full_row_avx512`] over a block-table row.
+///
+/// # Safety
+/// As [`h_rev_full_row_avx512`]; `row` was made for the
+/// landmark count `f` was built for, a multiple of 16.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx2,sse4.1")]
+unsafe fn h_rev_full_row_avx512_blocks(row: &Decoder, f: &RevFullRow, quantum: f32) -> f32 {
+    use core::arch::x86_64::*;
+    let sat = _mm512_set1_epi32(ALT_SATURATED as i32);
+    let unreach = _mm512_set1_epi32(ALT_UNREACHABLE as i32);
+    let mut acc = _mm512_setzero_ps();
+    let mut inf: u16 = 0;
+    for k in 0..f.s.len() / 32 {
+        let r = row.lanes(k);
+        for (w, half) in [(2 * k, _mm512_extracti64x4_epi64(r, 0)), (2 * k + 1, _mm512_extracti64x4_epi64(r, 1))] {
+            let r32 = _mm512_cvtepu16_epi32(half);
+            inf |= _mm512_cmpeq_epi32_mask(r32, unreach) & *f.inf.get_unchecked(w);
+            let t = _mm512_add_ps(
+                _mm512_mul_ps(_mm512_cvtepi32_ps(r32), _mm512_loadu_ps(f.s.as_ptr().add(16 * w))),
+                _mm512_loadu_ps(f.k.as_ptr().add(16 * w)),
+            );
+            let ok = _mm512_cmplt_epi32_mask(r32, sat) & *f.valid.get_unchecked(w);
+            acc = _mm512_mask_max_ps(acc, ok, acc, t);
+        }
+    }
+    if inf != 0 {
+        return f32::INFINITY;
+    }
+    (_mm512_reduce_max_ps(acc) - quantum).max(0.0)
 }
 
 /// [`h_rev_full_row_avx512`] over a packed row (16 lanes per step, decoded to u32:
@@ -1105,6 +1231,18 @@ impl<'a> LandmarkHeuristic<'a> {
             p.decode_row(v as usize, Unknown::REV_NODE, row);
             return self.h_rev_scalar(row, active);
         }
+        if let Some(b) = &self.blocks {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(f) = active.full.as_ref().filter(|_| stride.is_multiple_of(32)) {
+                // SAFETY: as below; the stride is a multiple of 32 and `parts` sizes
+                // `base` and `row` to the class and landmark count.
+                return unsafe { h_rev_full_row_avx512_blocks(&Decoder::new(b.parts(v as usize), b.landmarks()), f, self.quantum) };
+            }
+            let mut buf = [0u16; 2 * MAX_LANDMARKS];
+            let row = &mut buf[..stride];
+            b.decode_row(v as usize, row);
+            return self.h_rev_scalar(row, active);
+        }
         let vb = v as usize * stride;
         let row = &self.tab[vb..vb + stride];
         #[cfg(target_arch = "x86_64")]
@@ -1375,6 +1513,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The block table gives the plain table's bounds bit for bit, forward and backward,
+    /// for every row class and evaluator.
+    #[test]
+    fn blocks_match_plain() {
+        use crate::snapshot::alt_blocks;
+        for l in [5usize, 8, 16, 48, 64] {
+            let (keys, tab) = alt_blocks::tests::mixed_table(40, l);
+            let nodes = keys.len();
+            let section = alt_blocks::pack_blocks(&tab, &keys, l);
+            let plain = LandmarkHeuristic::new(nodes, l, &tab, ALT_QUANTUM_MS);
+            let blocks = LandmarkHeuristic::new_blocks(nodes, l, &section, ALT_QUANTUM_MS);
+            let mut finite = 0;
+            for goal in (0..nodes as u32).step_by(5) {
+                for k in [usize::MAX, 5] {
+                    let (a, b) = (plain.select_active(3, goal, k), blocks.select_active(3, goal, k));
+                    let anchors = [(3u32, 0.0f32), (11, 900.0), (goal / 2, 2400.0)];
+                    let (ar, br) = (plain.select_active_rev(&anchors, goal, k), blocks.select_active_rev(&anchors, goal, k));
+                    for u in 0..nodes as u32 {
+                        let (mut p, mut q) = ([0; 2 * MAX_LANDMARKS], [0; 2 * MAX_LANDMARKS]);
+                        assert_eq!(plain.row_exact(u, &mut p), blocks.row_exact(u, &mut q));
+                        let (x, y) = (plain.h_active(u, &a), blocks.h_active(u, &b));
+                        assert_eq!(x.to_bits(), y.to_bits(), "l={l} goal={goal} u={u} k={k}: {x} vs {y}");
+                        finite += (x > 0.0 && x.is_finite()) as u32;
+                        let (x, y) = (plain.h_active_rev(u, &ar), blocks.h_active_rev(u, &br));
+                        assert_eq!(x.to_bits(), y.to_bits(), "rev l={l} goal={goal} u={u} k={k}: {x} vs {y}");
+                    }
+                }
+            }
+            assert!(finite > 100, "{finite}");
         }
     }
 

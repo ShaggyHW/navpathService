@@ -8,7 +8,10 @@ memmap2 = "0.9"
 byteorder = "1"
 thiserror = "1"
 libc = "0.2"
-blake3 = { version = "1", optional = true }
+blake3 = { version = "1", features = ["rayon"] }
+rayon = "1"
+tracing = "0.1"
+brotli = "7"
 
 [dev-dependencies]
 tempfile = "3"
@@ -21,7 +24,9 @@ mimalloc = { version = "0.1", default-features = false }
 
 [features]
 default = []
-builder = ["blake3"]
+# Kept for callers that still name it; the writer is always compiled (the service expands
+# compact snapshots with it).
+builder = []
 # Escape hatch for deliberately portable (baseline x86-64) builds; without it, building
 # on x86_64 without -C target-cpu=native/x86-64-v3 is a compile error (see src/lib.rs).
 allow-baseline-cpu = []
